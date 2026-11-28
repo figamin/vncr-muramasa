@@ -474,6 +474,42 @@ class Database:
                 )
             """)
 
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS group_read_cycles (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id TEXT NOT NULL,
+                    vndb_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    start_date TEXT NOT NULL,
+                    end_date TEXT NOT NULL,
+                    duration_days INTEGER NOT NULL,
+                    estimated_hours REAL,
+                    params_version TEXT,
+                    hikaru_cycle_id INTEGER,
+                    discord_event_id TEXT,
+                    status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'completed', 'cancelled')),
+                    created_by TEXT,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            await db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_group_read_cycles_guild_status
+                ON group_read_cycles(guild_id, status, end_date DESC)
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS group_read_completions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cycle_id INTEGER NOT NULL,
+                    guild_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    rating REAL,
+                    review TEXT,
+                    completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(cycle_id, user_id),
+                    FOREIGN KEY(cycle_id) REFERENCES group_read_cycles(id)
+                )
+            """)
+
             await db.commit()
 
             # Run migrations to ensure all columns exist
@@ -3923,3 +3959,321 @@ class Database:
         except Exception as e:
             logger.error(f"Error getting onboarding funnel counts: {e}")
             return counts
+
+    # ------------------------------------------------------------------
+    # Group Read cycles & completions
+    # ------------------------------------------------------------------
+
+    async def _ensure_group_read_tables(self, db: aiosqlite.Connection) -> None:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS group_read_cycles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id TEXT NOT NULL,
+                vndb_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                start_date TEXT NOT NULL,
+                end_date TEXT NOT NULL,
+                duration_days INTEGER NOT NULL,
+                estimated_hours REAL,
+                params_version TEXT,
+                hikaru_cycle_id INTEGER,
+                discord_event_id TEXT,
+                status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'completed', 'cancelled')),
+                created_by TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("""
+            CREATE INDEX IF NOT EXISTS idx_group_read_cycles_guild_status
+            ON group_read_cycles(guild_id, status, end_date DESC)
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS group_read_completions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cycle_id INTEGER NOT NULL,
+                guild_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                rating REAL,
+                review TEXT,
+                completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(cycle_id, user_id),
+                FOREIGN KEY(cycle_id) REFERENCES group_read_cycles(id)
+            )
+        """)
+
+    async def create_group_read_cycle(
+        self,
+        guild_id: str,
+        vndb_id: str,
+        title: str,
+        start_date: str,
+        end_date: str,
+        duration_days: int,
+        *,
+        estimated_hours: Optional[float] = None,
+        params_version: Optional[str] = None,
+        hikaru_cycle_id: Optional[int] = None,
+        discord_event_id: Optional[str] = None,
+        created_by: Optional[str] = None,
+    ) -> Optional[int]:
+        """Insert a new active group-read cycle and return its row id."""
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await self._ensure_group_read_tables(db)
+                cursor = await db.execute(
+                    """
+                    INSERT INTO group_read_cycles (
+                        guild_id, vndb_id, title, start_date, end_date, duration_days,
+                        estimated_hours, params_version, hikaru_cycle_id,
+                        discord_event_id, status, created_by
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)
+                    """,
+                    (
+                        str(guild_id),
+                        str(vndb_id),
+                        str(title),
+                        str(start_date),
+                        str(end_date),
+                        int(duration_days),
+                        float(estimated_hours) if estimated_hours is not None else None,
+                        params_version,
+                        int(hikaru_cycle_id) if hikaru_cycle_id is not None else None,
+                        str(discord_event_id) if discord_event_id is not None else None,
+                        str(created_by) if created_by is not None else None,
+                    ),
+                )
+                await db.commit()
+                return cursor.lastrowid
+        except Exception as e:
+            logger.error(f"Error creating group read cycle: {e}")
+            return None
+
+    async def get_active_group_reads(self, guild_id: str) -> List[Dict[str, Any]]:
+        """Return active group-read cycles for *guild_id*, newest start first."""
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await self._ensure_group_read_tables(db)
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    """
+                    SELECT * FROM group_read_cycles
+                    WHERE guild_id = ? AND status = 'active'
+                    ORDER BY start_date DESC, id DESC
+                    """,
+                    (str(guild_id),),
+                ) as cursor:
+                    return [dict(row) for row in await cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"Error fetching active group reads: {e}")
+            return []
+
+    async def get_recent_group_reads(self, guild_id: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """Return recent group-read cycles (all statuses) for *guild_id*."""
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await self._ensure_group_read_tables(db)
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    """
+                    SELECT * FROM group_read_cycles
+                    WHERE guild_id = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (str(guild_id), int(limit)),
+                ) as cursor:
+                    return [dict(row) for row in await cursor.fetchall()]
+        except Exception as e:
+            logger.error(f"Error fetching recent group reads: {e}")
+            return []
+
+    async def get_group_read_cycle_by_id(self, cycle_id: int) -> Optional[Dict[str, Any]]:
+        """Fetch a single group-read cycle by ID."""
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await self._ensure_group_read_tables(db)
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    "SELECT * FROM group_read_cycles WHERE id = ?",
+                    (int(cycle_id),),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"Error fetching group read cycle {cycle_id}: {e}")
+            return None
+
+    async def update_group_read_cycle(
+        self,
+        cycle_id: int,
+        *,
+        status: Optional[str] = None,
+        discord_event_id: Optional[str] = None,
+        end_date: Optional[str] = None,
+        duration_days: Optional[int] = None,
+    ) -> bool:
+        """Update mutable fields on a group-read cycle."""
+        fields = []
+        params: List[Any] = []
+        if status is not None:
+            fields.append("status = ?")
+            params.append(status)
+        if discord_event_id is not None:
+            fields.append("discord_event_id = ?")
+            params.append(str(discord_event_id))
+        if end_date is not None:
+            fields.append("end_date = ?")
+            params.append(str(end_date))
+        if duration_days is not None:
+            fields.append("duration_days = ?")
+            params.append(int(duration_days))
+        if not fields:
+            return False
+
+        params.append(int(cycle_id))
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await self._ensure_group_read_tables(db)
+                cursor = await db.execute(
+                    f"UPDATE group_read_cycles SET {', '.join(fields)} WHERE id = ?",
+                    params,
+                )
+                await db.commit()
+                return cursor.rowcount > 0
+        except Exception as e:
+            logger.error(f"Error updating group read cycle {cycle_id}: {e}")
+            return False
+
+    async def mark_group_read_completed(
+        self,
+        cycle_id: int,
+        guild_id: str,
+        user_id: str,
+        *,
+        rating: Optional[float] = None,
+        review: Optional[str] = None,
+    ) -> bool:
+        """Record or update a member's completion for a group-read cycle."""
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await self._ensure_group_read_tables(db)
+                await db.execute(
+                    """
+                    INSERT INTO group_read_completions (cycle_id, guild_id, user_id, rating, review)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(cycle_id, user_id) DO UPDATE SET
+                        rating = COALESCE(excluded.rating, group_read_completions.rating),
+                        review = COALESCE(excluded.review, group_read_completions.review),
+                        completed_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        int(cycle_id),
+                        str(guild_id),
+                        str(user_id),
+                        float(rating) if rating is not None else None,
+                        review,
+                    ),
+                )
+                await db.commit()
+                return True
+        except Exception as e:
+            logger.error(f"Error marking group read completion: {e}")
+            return False
+
+    async def get_group_read_completion(
+        self, cycle_id: int, user_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Check whether a member has completed a group-read cycle."""
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await self._ensure_group_read_tables(db)
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    "SELECT * FROM group_read_completions WHERE cycle_id = ? AND user_id = ?",
+                    (int(cycle_id), str(user_id)),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"Error fetching group read completion: {e}")
+            return None
+
+    async def get_group_read_progress(self, cycle_id: int) -> Dict[str, Any]:
+        """Aggregate immersion logs and completions for a group-read cycle."""
+        empty: Dict[str, Any] = {
+            "total_duration": 0,
+            "total_characters": 0,
+            "total_logs": 0,
+            "participant_count": 0,
+            "leaderboard": [],
+            "completions": [],
+        }
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                await self._ensure_group_read_tables(db)
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    "SELECT * FROM group_read_cycles WHERE id = ?",
+                    (int(cycle_id),),
+                ) as cursor:
+                    cycle = await cursor.fetchone()
+                if not cycle:
+                    return empty
+
+                vndb_id = cycle["vndb_id"]
+                start_date = cycle["start_date"]
+                end_date = cycle["end_date"]
+
+                async with db.execute(
+                    """
+                    SELECT
+                        user_id,
+                        COALESCE(SUM(duration), 0) AS duration,
+                        COALESCE(SUM(CAST(json_extract(meta, '$.characters') AS INTEGER)), 0) AS characters,
+                        COUNT(*) AS logs
+                    FROM immersion_activities
+                    WHERE deleted_at IS NULL
+                      AND user_id NOT IN (SELECT user_id FROM user_blacklist)
+                      AND (
+                          CAST(json_extract(meta, '$.group_read_cycle_id') AS INTEGER) = ?
+                          OR (
+                              media_type = 'visual_novel'
+                              AND COALESCE(json_extract(meta, '$.vndb_id'), json_extract(meta, '$.vn.id')) = ?
+                              AND datetime(date) >= datetime(?)
+                              AND datetime(date) <= datetime(?)
+                          )
+                      )
+                    GROUP BY user_id
+                    ORDER BY duration DESC, characters DESC
+                    """,
+                    (int(cycle_id), vndb_id, start_date, end_date),
+                ) as cursor:
+                    leaderboard = [dict(row) for row in await cursor.fetchall()]
+
+                async with db.execute(
+                    """
+                    SELECT user_id, rating, review, completed_at
+                    FROM group_read_completions
+                    WHERE cycle_id = ?
+                      AND user_id NOT IN (SELECT user_id FROM user_blacklist)
+                    ORDER BY completed_at ASC
+                    """,
+                    (int(cycle_id),),
+                ) as cursor:
+                    completions = [dict(row) for row in await cursor.fetchall()]
+
+            total_duration = sum(int(r.get("duration") or 0) for r in leaderboard)
+            total_characters = sum(int(r.get("characters") or 0) for r in leaderboard)
+            total_logs = sum(int(r.get("logs") or 0) for r in leaderboard)
+            return {
+                "total_duration": total_duration,
+                "total_characters": total_characters,
+                "total_logs": total_logs,
+                "participant_count": len(leaderboard),
+                "leaderboard": leaderboard,
+                "completions": completions,
+            }
+        except Exception as e:
+            logger.error(f"Error computing group read progress for cycle {cycle_id}: {e}")
+            return empty

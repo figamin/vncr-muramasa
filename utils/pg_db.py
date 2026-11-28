@@ -1064,6 +1064,116 @@ class VNCRMultiDB:
             "summary": rd.get("summary") or "",
         }
 
+    async def get_vn_duration_signals(self, vndb_id: str) -> Optional[Dict[str, Any]]:
+        """Fetch playtime distributions and completion risk across vndb_stats, vndb, and egs."""
+        vn_id = self.normalize_vndb_id(vndb_id)
+        if not vn_id or not self.is_configured:
+            return None
+
+        stats_row, votes_row = await asyncio.gather(
+            self._fetchrow(
+                "vndb_stats",
+                """
+                SELECT
+                    vn.length, vn.length_minutes,
+                    vn.list_playing, vn.list_finished, vn.list_stalled, vn.list_dropped,
+                    ext.primary_egs_id, ext.egs_playtime_median, ext.egs_fun_time_median,
+                    ext.primary_bangumi_id
+                FROM visual_novels vn
+                LEFT JOIN vn_external_ratings ext ON ext.vn_id = vn.id
+                WHERE vn.id = $1
+                """,
+                vn_id,
+            ),
+            self._fetchrow(
+                "vndb",
+                """
+                SELECT
+                    count(*) AS all_n,
+                    percentile_cont(0.25) WITHIN GROUP (ORDER BY length) AS all_p25,
+                    percentile_cont(0.50) WITHIN GROUP (ORDER BY length) AS all_med,
+                    percentile_cont(0.75) WITHIN GROUP (ORDER BY length) AS all_p75,
+                    count(*) FILTER (WHERE 'ja' = ANY(lang)) AS ja_n,
+                    percentile_cont(0.25) WITHIN GROUP (ORDER BY length) FILTER (WHERE 'ja' = ANY(lang)) AS ja_p25,
+                    percentile_cont(0.50) WITHIN GROUP (ORDER BY length) FILTER (WHERE 'ja' = ANY(lang)) AS ja_med,
+                    percentile_cont(0.75) WITHIN GROUP (ORDER BY length) FILTER (WHERE 'ja' = ANY(lang)) AS ja_p75,
+                    count(*) FILTER (WHERE 'en' = ANY(lang)) AS en_n,
+                    percentile_cont(0.50) WITHIN GROUP (ORDER BY length) FILTER (WHERE 'en' = ANY(lang)) AS en_med
+                FROM vn_length_votes
+                WHERE vid = $1 AND length > 0
+                """,
+                vn_id,
+            ),
+        )
+
+        if stats_row is None and votes_row is None:
+            return None
+
+        sd = dict(stats_row) if stats_row else {}
+        vd = dict(votes_row) if votes_row else {}
+
+        egs_id = sd.get("primary_egs_id")
+        egs_row = None
+        if egs_id is not None:
+            egs_row = await self._fetchrow(
+                "egs",
+                """
+                SELECT
+                    count(*) AS egs_play_votes,
+                    percentile_cont(0.25) WITHIN GROUP (ORDER BY total_play_time) AS egs_p25,
+                    percentile_cont(0.50) WITHIN GROUP (ORDER BY total_play_time) AS egs_med,
+                    percentile_cont(0.75) WITHIN GROUP (ORDER BY total_play_time) AS egs_p75
+                FROM userreview
+                WHERE game = $1
+                  AND total_play_time IS NOT NULL
+                  AND total_play_time > 0
+                """,
+                int(egs_id),
+            )
+        ed = dict(egs_row) if egs_row else {}
+
+        def _num(val: Any) -> Optional[float]:
+            return float(val) if val is not None else None
+
+        finished = int(sd.get("list_finished") or 0)
+        stalled = int(sd.get("list_stalled") or 0)
+        dropped = int(sd.get("list_dropped") or 0)
+        completion_sample = finished + stalled + dropped
+        stall_drop_rate = (
+            round((stalled + dropped) / completion_sample, 4)
+            if completion_sample >= 20
+            else None
+        )
+
+        egs_votes = int(ed.get("egs_play_votes") or 0)
+        egs_med = _num(ed.get("egs_med"))
+        if egs_med is None and sd.get("egs_playtime_median") is not None:
+            egs_med = float(sd["egs_playtime_median"])
+
+        return {
+            "vndb_id": vn_id,
+            "length": sd.get("length"),
+            "length_minutes": _num(sd.get("length_minutes")),
+            "vndb_all_votes": int(vd.get("all_n") or 0),
+            "vndb_all_p25_minutes": _num(vd.get("all_p25")),
+            "vndb_all_median_minutes": _num(vd.get("all_med")),
+            "vndb_all_p75_minutes": _num(vd.get("all_p75")),
+            "vndb_ja_votes": int(vd.get("ja_n") or 0),
+            "vndb_ja_p25_minutes": _num(vd.get("ja_p25")),
+            "vndb_ja_median_minutes": _num(vd.get("ja_med")),
+            "vndb_ja_p75_minutes": _num(vd.get("ja_p75")),
+            "vndb_en_votes": int(vd.get("en_n") or 0),
+            "vndb_en_median_minutes": _num(vd.get("en_med")),
+            "egs_id": int(egs_id) if egs_id is not None else None,
+            "egs_play_votes": egs_votes,
+            "egs_p25_hours": _num(ed.get("egs_p25")),
+            "egs_median_hours": egs_med,
+            "egs_p75_hours": _num(ed.get("egs_p75")),
+            "egs_fun_hours": _num(sd.get("egs_fun_time_median")),
+            "completion_sample": completion_sample if completion_sample > 0 else None,
+            "stall_drop_rate": stall_drop_rate,
+        }
+
 
 _pg_db_instance: Optional[VNCRMultiDB] = None
 

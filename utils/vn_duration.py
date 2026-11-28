@@ -1,30 +1,24 @@
-"""Reading-window estimation for the VN-of-the-Month cycle.
+"""Reading-window estimation for the VN-of-the-Month cycle (``vn-window-2``).
 
-The window a group gets to read a chosen visual novel is derived from three
-kinds of evidence:
+The window a group gets to read a chosen visual novel fuses up to four
+independent evidence sources in log-space, weighted by sample reliability
+and protected against edition/episode mismatches by automatic outlier damping:
 
-1. **VNDB playtime** (``length_minutes``, averaged over ``length_votes``
-   voters) — the anchor. VNDB does not expose a per-language breakdown, so this
-   is the global average, not a Japanese-only one.
-2. **The script itself** — jiten.moe's ``characterCount`` (moji) converted to
-   hours with a *native Japanese* reading rate, plus a difficulty correction.
-   Thin VNDB samples (few votes) are pulled toward this estimate.
-3. **The server's own measured pace** — characters per hour of logged VN time
-   and the typical session length, both taken from the immersion activities
-   table. These turn "hours of reading" into "calendar days".
+1. **Jiten script evidence** (``characterCount`` & ``difficultyRaw``) converted
+   directly to server reading hours via the server's measured VN reading pace
+   and difficulty multiplier (``m_D``).
+2. **VNDB Japanese-language playtime votes** (``vn_length_votes`` filtered to
+   ``'ja' = ANY(lang)``) — direct L2 Japanese learner completion times.
+3. **EroGamescape native Japanese playtime** (``egs.userreview`` median & IQR)
+   scaled from native reading pace (26,000 moji/h) to server pace, with a
+   moderate difficulty adjustment.
+4. **VNDB global playtime** (median of ``vn_length_votes`` or ``length_minutes``)
+   scaled using the empirical VNDB-global-to-native calibration (19,300 moji/h)
+   so learner slowdown is never double-counted.
 
-Everything here is pure and deterministic: same inputs, same window. The
-caller is expected to snapshot the inputs (and this module's ``PARAMS_VERSION``)
-so a later VNDB edit cannot move a deadline.
-
-Model, in order::
-
-    T_M   = moji / R_jp                     (hours at native speed)
-    m_D   = clamp((difficulty / D_0) ** g)  (difficulty correction)
-    T_jp  = L * ((T_M * m_D) / L) ** beta   (blend toward VNDB)
-    r     = clamp(R_jp / R_srv)             (server speed ratio)
-    d     = clamp(session_hours * phi)      (hours per calendar day)
-    W     = ceil_week(T_jp * r * (1 + s) / d)
+When multiple sources are available, divergent outliers (e.g., an episodic
+EGS mapping vs full-VN VNDB/Jiten figures) are automatically down-weighted.
+Playtime spread (IQR) and VNDB stall/drop rates provide group-pacing warnings.
 """
 
 from __future__ import annotations
@@ -33,10 +27,9 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-PARAMS_VERSION = "vn-window-1"
+PARAMS_VERSION = "vn-window-2"
 
-# Fallback when the server has no usable immersion history: a little over an
-# hour of reading on an active day.
+# Fallback when the server has no usable immersion history.
 DEFAULT_SESSION_HOURS = 1.5
 
 
@@ -71,27 +64,41 @@ def weighted_median(pairs: Sequence[Tuple[float, float]]) -> Optional[float]:
 
 @dataclass(frozen=True)
 class DurationParams:
-    """Tunables for :func:`estimate_window`.
+    """Tunables for :func:`estimate_window` (calibrated against multi-DB data)."""
 
-    Defaults are the values agreed in the design; change them deliberately and
-    bump :data:`PARAMS_VERSION` so stored cycles stay explainable.
-    """
+    #: Native Japanese reading rate for EGS playtime scaling (moji/hour).
+    native_chars_per_hour: float = 26_000.0
+    #: Empirical VNDB-global reference pace (26,000 / 1.345 empirical ratio).
+    vndb_global_chars_per_hour: float = 19_300.0
+    #: Typical L2 Japanese VNDB voter reading pace (moji/hour).
+    vndb_ja_reference_chars_per_hour: float = 16_500.0
+    #: Default learner pace when server immersion history is unavailable.
+    default_learner_chars_per_hour: float = 15_000.0
 
-    #: Native Japanese reading rate for VN prose, in moji per hour (400/min).
-    native_chars_per_hour: float = 24_000.0
-    #: Difficulty pivot; jiten's ``difficultyRaw`` for an average VN.
-    difficulty_pivot: float = 2.0
-    difficulty_gamma: float = 0.25
+    #: Empirical median of jiten.vn_difficulty.difficulty_raw across 2,963 VNs.
+    difficulty_pivot: float = 2.15
+    difficulty_gamma: float = 0.30
     difficulty_min: float = 0.85
-    difficulty_max: float = 1.35
-    #: Blend exponent toward the text estimate for a confident / thin VNDB sample.
+    difficulty_max: float = 1.40
+
+    #: Legacy blend attributes preserved for caller compatibility.
     blend_beta_confident: float = 0.35
     blend_beta_thin: float = 0.60
-    #: ``length_votes`` at or above which the VNDB average is trusted.
     confident_votes: int = 20
+
+    #: Pace ratio bounds per source.
     speed_ratio_min: float = 0.75
-    speed_ratio_max: float = 1.75
-    #: Fraction of days a participant is expected to actually read.
+    speed_ratio_max: float = 2.25
+    vndb_global_ratio_min: float = 0.75
+    vndb_global_ratio_max: float = 1.85
+    vndb_ja_ratio_min: float = 0.80
+    vndb_ja_ratio_max: float = 1.25
+
+    #: Outlier damping thresholds (multiplicative divergence from weighted median).
+    outlier_ratio_threshold: float = 2.0
+    outlier_note_threshold: float = 2.5
+
+    #: Calendar pacing parameters.
     participation_factor: float = 0.6
     daily_hours_min: float = 0.5
     daily_hours_max: float = 4.0
@@ -103,8 +110,23 @@ class DurationParams:
 
 
 @dataclass
+class SourceEstimate:
+    """One normalized evidence source contributing to the fused reading time."""
+
+    key: str
+    label: str
+    raw_display: str
+    server_hours: float
+    base_weight: float
+    effective_weight: float
+    weight_share: float = 0.0
+    damped: bool = False
+    divergence_ratio: float = 1.0
+
+
+@dataclass
 class WindowEstimate:
-    """Result of :func:`estimate_window`, including every intermediate step."""
+    """Result of :func:`estimate_window`, including per-source fusion and diagnostics."""
 
     vndb_id: Optional[str] = None
     moji: Optional[int] = None
@@ -112,15 +134,29 @@ class WindowEstimate:
     length_minutes: Optional[float] = None
     length_votes: Optional[int] = None
     egs_playtime_hours: Optional[float] = None
+    egs_play_votes: Optional[int] = None
+    egs_fun_hours: Optional[float] = None
+    vndb_ja_minutes: Optional[float] = None
+    vndb_ja_votes: Optional[int] = None
 
-    text_hours: Optional[float] = None          # T_M
+    text_hours: Optional[float] = None          # T_M at native speed
     difficulty_multiplier: float = 1.0          # m_D
-    blend_beta: float = 0.0                     # beta
-    native_hours: float = 0.0                   # T_jp
+    blend_beta: float = 0.0                     # legacy compatibility indicator
+    native_hours: float = 0.0                   # implied native hours (server_hours / speed_ratio)
 
     server_chars_per_hour: Optional[float] = None
-    speed_ratio: float = 1.0                    # r
-    server_hours: float = 0.0                   # T_jp * r
+    speed_ratio: float = 1.0                    # r (native -> server ratio)
+    server_hours: float = 0.0                   # fused expected server reading hours
+
+    sources: List[SourceEstimate] = field(default_factory=list)
+    confidence: str = "Low"
+
+    spread_p25_hours: Optional[float] = None
+    spread_p75_hours: Optional[float] = None
+    spread_source: Optional[str] = None
+    spread_ratio: Optional[float] = None
+    stall_drop_rate: Optional[float] = None
+    completion_sample: Optional[int] = None
 
     session_hours: float = DEFAULT_SESSION_HOURS
     daily_hours: float = DEFAULT_SESSION_HOURS  # d
@@ -153,28 +189,33 @@ class WindowEstimate:
             return format_hours(value) if value is not None else "—"
 
         rows: List[Tuple[str, str]] = [
-            ("VNDB playtime", (
-                f"{hours((self.length_minutes or 0) / 60)} "
-                f"({self.length_votes or 0} votes)"
-            )),
+            ("Confidence", self.confidence),
         ]
-        if self.egs_playtime_hours:
-            rows.append(("EGS playtime", f"{format_hours(self.egs_playtime_hours)} (median)"))
+        for src in self.sources:
+            pct = int(round(src.weight_share * 100))
+            suffix = ", damped" if src.damped else ""
+            rows.append((src.label, f"{src.raw_display} → {hours(src.server_hours)} ({pct}%{suffix})"))
+
         rows.extend([
-            ("Script length", f"{self.moji:,} moji" if self.moji else "unknown"),
-            ("Difficulty (jiten)", f"{self.difficulty:.2f}" if self.difficulty is not None else "unknown"),
-            ("Native estimate T_M", hours(self.text_hours)),
+            ("Fused read time", hours(self.server_hours)),
             ("Difficulty factor m_D", f"×{self.difficulty_multiplier:.3f}"),
-            ("Blend β / T_jp", f"{self.blend_beta:.2f} → {hours(self.native_hours)}"),
             ("Server pace", (
                 f"{self.server_chars_per_hour:,.0f} moji/h"
-                if self.server_chars_per_hour else "unavailable"
+                if self.server_chars_per_hour else "unavailable (15,000 default)"
             )),
-            ("Speed ratio r", f"×{self.speed_ratio:.2f} → {hours(self.server_hours)}"),
             ("Daily commitment d", f"{self.daily_hours:.2f} h/day"),
             ("With slack", hours(self.total_hours)),
             ("Raw window", f"{self.raw_days:.1f} days"),
         ])
+        if self.spread_p25_hours is not None and self.spread_p75_hours is not None:
+            rows.append((
+                "Playtime IQR",
+                f"{hours(self.spread_p25_hours)} – {hours(self.spread_p75_hours)}",
+            ))
+        if self.stall_drop_rate is not None:
+            rows.append(("Stall/drop rate", f"{self.stall_drop_rate * 100:.0f}%"))
+        if self.egs_fun_hours:
+            rows.append(("EGS time until fun", f"~{self.egs_fun_hours:.0f}h"))
         return rows
 
 
@@ -208,7 +249,7 @@ def difficulty_multiplier(difficulty: Optional[float], params: DurationParams) -
 
 
 def blend_beta(length_votes: Optional[int], has_moji: bool, params: DurationParams) -> float:
-    """Exponent used to blend the text estimate toward the VNDB average."""
+    """Legacy blend exponent retained for compatibility."""
     if not has_moji:
         return 0.0
     try:
@@ -233,84 +274,258 @@ def estimate_window(
     session_hours: Optional[float] = None,
     params: DurationParams = DurationParams(),
     vndb_id: Optional[str] = None,
+    vndb_all_median_minutes: Optional[float] = None,
+    vndb_all_p25_minutes: Optional[float] = None,
+    vndb_all_p75_minutes: Optional[float] = None,
+    vndb_all_votes: Optional[int] = None,
+    vndb_ja_minutes: Optional[float] = None,
+    vndb_ja_p25_minutes: Optional[float] = None,
+    vndb_ja_p75_minutes: Optional[float] = None,
+    vndb_ja_votes: Optional[int] = None,
+    egs_play_votes: Optional[int] = None,
+    egs_p25_hours: Optional[float] = None,
+    egs_p75_hours: Optional[float] = None,
+    egs_fun_hours: Optional[float] = None,
+    stall_drop_rate: Optional[float] = None,
+    completion_sample: Optional[int] = None,
+    vndb_global_is_bucket: bool = False,
 ) -> WindowEstimate:
     """Compute how many days a group needs to read one visual novel.
 
-    ``moji``, ``length_minutes``, and/or ``egs_playtime_hours`` must be supplied;
-    everything else degrades gracefully to a neutral assumption (documented in ``notes``).
+    Fuses Jiten script stats, VNDB Japanese-only votes, EGS native playtime,
+    and VNDB global playtime in log-space with automatic outlier damping.
     """
+    global_mins = vndb_all_median_minutes if vndb_all_median_minutes else length_minutes
+    global_votes = vndb_all_votes if vndb_all_votes is not None and vndb_all_votes > 0 else length_votes
+
     estimate = WindowEstimate(
         vndb_id=vndb_id,
         moji=int(moji) if moji else None,
         difficulty=float(difficulty) if difficulty else None,
-        length_minutes=float(length_minutes) if length_minutes else None,
-        length_votes=int(length_votes) if length_votes is not None else None,
+        length_minutes=float(global_mins) if global_mins else None,
+        length_votes=int(global_votes) if global_votes is not None else None,
         egs_playtime_hours=float(egs_playtime_hours) if egs_playtime_hours else None,
+        egs_play_votes=int(egs_play_votes) if egs_play_votes is not None else None,
+        egs_fun_hours=float(egs_fun_hours) if egs_fun_hours else None,
+        vndb_ja_minutes=float(vndb_ja_minutes) if vndb_ja_minutes else None,
+        vndb_ja_votes=int(vndb_ja_votes) if vndb_ja_votes is not None else None,
+        stall_drop_rate=float(stall_drop_rate) if stall_drop_rate is not None else None,
+        completion_sample=int(completion_sample) if completion_sample is not None else None,
         max_days=params.max_days,
         min_days=params.min_days,
     )
     notes = estimate.notes
 
-    if not estimate.moji and not estimate.length_minutes and not estimate.egs_playtime_hours:
-        raise ValueError("estimate_window needs moji, length_minutes, or egs_playtime_hours")
+    has_global = bool(estimate.length_minutes and estimate.length_minutes > 0)
+    has_ja = bool(estimate.vndb_ja_minutes and estimate.vndb_ja_minutes > 0 and (estimate.vndb_ja_votes or 0) >= 1)
+    has_egs = bool(estimate.egs_playtime_hours and estimate.egs_playtime_hours > 0)
+    has_moji = bool(estimate.moji and estimate.moji > 0)
 
-    # --- 1. text-based native estimate ------------------------------------
-    text_hours = hours_from_moji(estimate.moji, params)
-    if text_hours is not None:
-        estimate.text_hours = text_hours
-        estimate.difficulty_multiplier = difficulty_multiplier(estimate.difficulty, params)
-    else:
-        notes.append("No jiten character count: using playtime average only.")
-        estimate.difficulty_multiplier = 1.0
+    if not (has_moji or has_ja or has_egs or has_global):
+        raise ValueError("estimate_window needs moji, VNDB playtime, or EGS playtime")
 
-    adjusted_text = (
-        estimate.text_hours * estimate.difficulty_multiplier
-        if estimate.text_hours is not None else None
-    )
-
-    # --- 2. blend toward VNDB (or EGS median playtime fallback) ------------
-    estimate.blend_beta = blend_beta(
-        estimate.length_votes, estimate.text_hours is not None, params
-    )
-    if estimate.length_minutes and adjusted_text:
-        anchor = estimate.length_minutes / 60.0
-        ratio = adjusted_text / anchor if anchor > 0 else 1.0
-        estimate.native_hours = anchor * (ratio ** estimate.blend_beta)
-        if (estimate.length_votes or 0) < params.confident_votes:
-            notes.append(
-                f"VNDB has only {estimate.length_votes or 0} playtime votes; the "
-                "script length carries more weight."
-            )
-    elif estimate.length_minutes:
-        estimate.native_hours = estimate.length_minutes / 60.0
-    elif estimate.egs_playtime_hours and adjusted_text:
-        anchor = estimate.egs_playtime_hours
-        ratio = adjusted_text / anchor if anchor > 0 else 1.0
-        estimate.native_hours = anchor * (ratio ** estimate.blend_beta)
-        notes.append("No VNDB playtime: using EroGamescape median playtime.")
-    elif estimate.egs_playtime_hours:
-        estimate.native_hours = estimate.egs_playtime_hours
-        notes.append("No VNDB playtime: using EroGamescape median playtime.")
-    else:
-        estimate.native_hours = adjusted_text or 0.0
-        notes.append("No VNDB or EGS playtime: using the script-based estimate.")
-
-    # --- 3. server speed ratio --------------------------------------------
-    if server_chars_per_hour and server_chars_per_hour > 0:
+    # --- 1. Server reading pace & calibration ratios ----------------------
+    has_server_cph = bool(server_chars_per_hour and server_chars_per_hour > 0)
+    if has_server_cph:
         estimate.server_chars_per_hour = float(server_chars_per_hour)
-        estimate.speed_ratio = clamp(
-            params.native_chars_per_hour / estimate.server_chars_per_hour,
-            params.speed_ratio_min,
-            params.speed_ratio_max,
-        )
-        if estimate.server_chars_per_hour <= 0:  # pragma: no cover - guarded above
-            estimate.speed_ratio = 1.0
+        effective_cph = estimate.server_chars_per_hour
     else:
-        notes.append("No server reading pace available: assuming native speed.")
+        effective_cph = params.default_learner_chars_per_hour
+        notes.append(
+            f"No server reading pace available: assuming {params.default_learner_chars_per_hour:,.0f} "
+            "moji/h learner default."
+        )
 
-    estimate.server_hours = estimate.native_hours * estimate.speed_ratio
+    estimate.speed_ratio = clamp(
+        params.native_chars_per_hour / effective_cph,
+        params.speed_ratio_min,
+        params.speed_ratio_max,
+    )
+    r_native = estimate.speed_ratio
+    r_global = clamp(
+        params.vndb_global_chars_per_hour / effective_cph,
+        params.vndb_global_ratio_min,
+        params.vndb_global_ratio_max,
+    )
+    r_ja = (
+        clamp(
+            (params.vndb_ja_reference_chars_per_hour / effective_cph) ** 0.5,
+            params.vndb_ja_ratio_min,
+            params.vndb_ja_ratio_max,
+        )
+        if has_server_cph
+        else 1.0
+    )
 
-    # --- 4. calendar conversion -------------------------------------------
+    # --- 2. Difficulty correction & native text estimate ------------------
+    estimate.text_hours = hours_from_moji(estimate.moji, params)
+    estimate.difficulty_multiplier = difficulty_multiplier(estimate.difficulty, params)
+    m_D = estimate.difficulty_multiplier
+    if not has_moji:
+        notes.append("No jiten character count: relying on playtime reports.")
+
+    # --- 3. Build independent evidence sources (in server reading hours) --
+    sources: List[SourceEstimate] = []
+
+    if has_moji:
+        t_jiten = (float(estimate.moji) / effective_cph) * m_D
+        w_jiten = 1.0 if has_server_cph else 0.70
+        diff_label = f" · diff {estimate.difficulty:.2f}" if estimate.difficulty else ""
+        sources.append(SourceEstimate(
+            key="jiten",
+            label="Jiten script",
+            raw_display=f"{estimate.moji:,} moji{diff_label}",
+            server_hours=max(t_jiten, 0.05),
+            base_weight=w_jiten,
+            effective_weight=w_jiten,
+        ))
+
+    if has_ja:
+        ja_n = int(estimate.vndb_ja_votes or 0)
+        t_ja = (float(estimate.vndb_ja_minutes) / 60.0) * r_ja
+        w_ja = 1.20 * (ja_n / (ja_n + 10.0))
+        sources.append(SourceEstimate(
+            key="vndb_ja",
+            label="VNDB JP votes",
+            raw_display=f"{format_hours(float(estimate.vndb_ja_minutes) / 60.0)} ({ja_n}v)",
+            server_hours=max(t_ja, 0.05),
+            base_weight=w_ja,
+            effective_weight=w_ja,
+        ))
+
+    if has_egs:
+        e_votes = estimate.egs_play_votes if estimate.egs_play_votes and estimate.egs_play_votes > 0 else 10
+        t_egs = float(estimate.egs_playtime_hours) * r_native * (m_D ** 0.5)
+        w_egs = 1.0 * (e_votes / (e_votes + 25.0))
+        v_text = f" ({estimate.egs_play_votes}v)" if estimate.egs_play_votes else ""
+        sources.append(SourceEstimate(
+            key="egs",
+            label="EGS native",
+            raw_display=f"{format_hours(estimate.egs_playtime_hours)}{v_text}",
+            server_hours=max(t_egs, 0.05),
+            base_weight=w_egs,
+            effective_weight=w_egs,
+        ))
+
+    if has_global:
+        g_hours = float(estimate.length_minutes) / 60.0
+        t_global = g_hours * r_global
+        if vndb_global_is_bucket:
+            w_global = 0.25
+            raw_disp = f"~{format_hours(g_hours)} (bucket)"
+        else:
+            g_votes = max(int(estimate.length_votes or 0), 1)
+            w_global = 0.80 * (g_votes / (g_votes + 20.0))
+            raw_disp = f"{format_hours(g_hours)} ({estimate.length_votes or 0}v)"
+        sources.append(SourceEstimate(
+            key="vndb_global",
+            label="VNDB global",
+            raw_display=raw_disp,
+            server_hours=max(t_global, 0.05),
+            base_weight=w_global,
+            effective_weight=w_global,
+        ))
+
+    # --- 4. Outlier damping & log-space fusion ----------------------------
+    if len(sources) >= 2:
+        t_ref = weighted_median([(s.server_hours, s.base_weight) for s in sources]) or sources[0].server_hours
+        for s in sources:
+            div = max(s.server_hours / t_ref, t_ref / s.server_hours)
+            s.divergence_ratio = div
+            if div > params.outlier_ratio_threshold:
+                s.effective_weight = s.base_weight * ((params.outlier_ratio_threshold / div) ** 2)
+                s.damped = True
+                if div >= params.outlier_note_threshold:
+                    extra = (
+                        " (possible edition/episode mismatch)"
+                        if s.key == "egs" else ""
+                    )
+                    notes.append(
+                        f"{s.label} diverges strongly ({div:.1f}×) from other sources{extra}; down-weighted."
+                    )
+
+    total_w = sum(s.effective_weight for s in sources)
+    if total_w <= 0:  # pragma: no cover - defensive
+        total_w = float(len(sources))
+        for s in sources:
+            s.effective_weight = 1.0
+
+    for s in sources:
+        s.weight_share = s.effective_weight / total_w
+
+    fused_log = sum(s.effective_weight * math.log(s.server_hours) for s in sources) / total_w
+    estimate.server_hours = math.exp(fused_log)
+    estimate.native_hours = estimate.server_hours / r_native if r_native > 0 else estimate.server_hours
+    estimate.sources = sources
+    estimate.blend_beta = blend_beta(estimate.length_votes, has_moji, params)
+
+    undamped_count = sum(1 for s in sources if not s.damped)
+    if total_w >= 1.6 and undamped_count >= 2 and (has_server_cph or (estimate.vndb_ja_votes or 0) >= 10):
+        estimate.confidence = "High"
+    elif total_w >= 0.7:
+        estimate.confidence = "Medium"
+    else:
+        estimate.confidence = "Low"
+
+    # --- 5. Playtime spread (IQR) & group risk diagnostics ----------------
+    egs_src = next((s for s in sources if s.key == "egs"), None)
+    if (
+        has_ja
+        and (estimate.vndb_ja_votes or 0) >= 5
+        and vndb_ja_p25_minutes and vndb_ja_p75_minutes
+        and vndb_ja_p25_minutes > 0 and vndb_ja_p75_minutes >= vndb_ja_p25_minutes
+    ):
+        estimate.spread_p25_hours = (float(vndb_ja_p25_minutes) / 60.0) * r_ja
+        estimate.spread_p75_hours = (float(vndb_ja_p75_minutes) / 60.0) * r_ja
+        estimate.spread_source = f"VNDB JP (n={estimate.vndb_ja_votes})"
+        p50_scaled = (float(estimate.vndb_ja_minutes) / 60.0) * r_ja
+        if p50_scaled > 0:
+            estimate.spread_ratio = estimate.spread_p75_hours / p50_scaled
+    elif (
+        has_egs
+        and (estimate.egs_play_votes or 0) >= 10
+        and (egs_src is None or not egs_src.damped)
+        and egs_p25_hours and egs_p75_hours
+        and egs_p25_hours > 0 and egs_p75_hours >= egs_p25_hours
+    ):
+        scale = r_native * (m_D ** 0.5)
+        estimate.spread_p25_hours = float(egs_p25_hours) * scale
+        estimate.spread_p75_hours = float(egs_p75_hours) * scale
+        estimate.spread_source = f"EGS (n={estimate.egs_play_votes})"
+        p50_scaled = float(estimate.egs_playtime_hours) * scale
+        if p50_scaled > 0:
+            estimate.spread_ratio = estimate.spread_p75_hours / p50_scaled
+    elif (
+        has_global
+        and (estimate.length_votes or 0) >= 10
+        and vndb_all_p25_minutes and vndb_all_p75_minutes
+        and vndb_all_p25_minutes > 0 and vndb_all_p75_minutes >= vndb_all_p25_minutes
+    ):
+        estimate.spread_p25_hours = (float(vndb_all_p25_minutes) / 60.0) * r_global
+        estimate.spread_p75_hours = (float(vndb_all_p75_minutes) / 60.0) * r_global
+        estimate.spread_source = f"VNDB global (n={estimate.length_votes})"
+        p50_scaled = (float(estimate.length_minutes) / 60.0) * r_global
+        if p50_scaled > 0:
+            estimate.spread_ratio = estimate.spread_p75_hours / p50_scaled
+
+    if estimate.spread_ratio is not None and estimate.spread_ratio >= 1.45:
+        notes.append(
+            f"Wide playtime variance ({estimate.spread_source} P75 is "
+            f"{estimate.spread_ratio:.2f}× median); slower readers may need extra buffer."
+        )
+
+    if estimate.stall_drop_rate is not None and estimate.stall_drop_rate >= 0.25:
+        notes.append(
+            f"Elevated VNDB stall/drop rate ({estimate.stall_drop_rate * 100:.0f}% across "
+            f"{estimate.completion_sample:,} tracked lists)."
+        )
+
+    if estimate.egs_fun_hours and estimate.egs_fun_hours >= 4:
+        notes.append(
+            f"EGS median 'time until fun' is ~{estimate.egs_fun_hours:.0f}h — useful benchmark for Checkpoint 1."
+        )
+
+    # --- 6. Calendar conversion -------------------------------------------
     if session_hours and session_hours > 0:
         estimate.session_hours = float(session_hours)
     else:
@@ -328,7 +543,7 @@ def estimate_window(
     estimate.total_hours = estimate.server_hours * (1.0 + params.slack)
     estimate.raw_days = estimate.total_hours / estimate.daily_hours
 
-    # --- 5. rounding and bounds -------------------------------------------
+    # --- 7. Rounding and bounds -------------------------------------------
     aligned = math.ceil(estimate.raw_days / params.week_alignment) * params.week_alignment
     if aligned < params.min_days:
         aligned = params.min_days
@@ -352,30 +567,47 @@ def estimate_from_sources(
     vndb_id: Optional[str] = None,
     assume_chars_per_hour: Optional[float] = None,
     assume_session_hours: Optional[float] = None,
+    duration_signals: Optional[Dict[str, Any]] = None,
 ) -> WindowEstimate:
-    """Adapt VNDB + jiten + repository payloads into :func:`estimate_window`.
-
-    ``jiten_info`` is a ``JitenInfo`` (duck-typed: ``character_count`` and
-    ``difficulty_raw``) and ``speed_stats`` is
-    ``ActivityRepository.get_reading_speed_stats()`` output.
-    """
+    """Adapt VNDB + jiten + EGS + repository payloads into :func:`estimate_window`."""
     vndb = vndb_data or {}
+    sig = duration_signals or {}
+
     moji = getattr(jiten_info, "character_count", None) if jiten_info else None
     difficulty = getattr(jiten_info, "difficulty_raw", None) if jiten_info else None
+    if not moji and isinstance(vndb.get("jiten"), dict):
+        moji = vndb["jiten"].get("character_count")
+        difficulty = difficulty or vndb["jiten"].get("difficulty_raw")
 
     ext = vndb.get("external_ratings") or {}
-    egs_playtime_hours = ext.get("egs_playtime_median")
+    egs_playtime_hours = sig.get("egs_median_hours") or ext.get("egs_playtime_median")
+    egs_play_votes = sig.get("egs_play_votes")
+    egs_p25_hours = sig.get("egs_p25_hours")
+    egs_p75_hours = sig.get("egs_p75_hours")
+    egs_fun_hours = sig.get("egs_fun_hours") or ext.get("egs_fun_time_median")
 
-    length_minutes = vndb.get("length_minutes")
-    length_votes = vndb.get("length_votes")
-    if not length_minutes and not egs_playtime_hours:
-        # Fall back to the length bucket (1-5) midpoints when neither
-        # length_minutes nor EGS playtime is available.
+    vndb_all_median_minutes = sig.get("vndb_all_median_minutes")
+    vndb_all_p25_minutes = sig.get("vndb_all_p25_minutes")
+    vndb_all_p75_minutes = sig.get("vndb_all_p75_minutes")
+    vndb_all_votes = sig.get("vndb_all_votes")
+
+    vndb_ja_minutes = sig.get("vndb_ja_median_minutes")
+    vndb_ja_p25_minutes = sig.get("vndb_ja_p25_minutes")
+    vndb_ja_p75_minutes = sig.get("vndb_ja_p75_minutes")
+    vndb_ja_votes = sig.get("vndb_ja_votes")
+
+    length_minutes = vndb.get("length_minutes") or sig.get("length_minutes")
+    length_votes = vndb.get("length_votes") or vndb_all_votes
+
+    vndb_global_is_bucket = False
+    if not length_minutes and not vndb_all_median_minutes and not egs_playtime_hours and not vndb_ja_minutes:
+        # Fall back to coarse VNDB length bucket (1-5) only when no granular playtime exists.
         bucket_hours = {1: 1.5, 2: 6.0, 3: 20.0, 4: 40.0, 5: 80.0}
-        bucket = vndb.get("length")
+        bucket = vndb.get("length") or sig.get("length")
         if isinstance(bucket, (int, float)) and int(bucket) in bucket_hours:
             length_minutes = bucket_hours[int(bucket)] * 60.0
             length_votes = length_votes or 0
+            vndb_global_is_bucket = True
 
     stats = speed_stats or {}
     server_cph = assume_chars_per_hour or stats.get("chars_per_hour")
@@ -391,8 +623,23 @@ def estimate_from_sources(
         session_hours=session,
         params=params,
         vndb_id=vndb_id,
+        vndb_all_median_minutes=vndb_all_median_minutes,
+        vndb_all_p25_minutes=vndb_all_p25_minutes,
+        vndb_all_p75_minutes=vndb_all_p75_minutes,
+        vndb_all_votes=vndb_all_votes,
+        vndb_ja_minutes=vndb_ja_minutes,
+        vndb_ja_p25_minutes=vndb_ja_p25_minutes,
+        vndb_ja_p75_minutes=vndb_ja_p75_minutes,
+        vndb_ja_votes=vndb_ja_votes,
+        egs_play_votes=egs_play_votes,
+        egs_p25_hours=egs_p25_hours,
+        egs_p75_hours=egs_p75_hours,
+        egs_fun_hours=egs_fun_hours,
+        stall_drop_rate=sig.get("stall_drop_rate"),
+        completion_sample=sig.get("completion_sample"),
+        vndb_global_is_bucket=vndb_global_is_bucket,
     )
-    if not stats.get("usable", True):
+    if stats and not stats.get("usable", True) and not assume_chars_per_hour:
         estimate.notes.append(
             f"Server pace is based on a thin sample ({stats.get('users', 0)} "
             f"members, {stats.get('hours', 0):.1f} h)."

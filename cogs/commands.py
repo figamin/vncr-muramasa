@@ -501,7 +501,7 @@ class CommandsCog(commands.Cog):
                             admin_commands.append((name, info))
                     
                     # Categorize admin commands
-                    vn_pool_cmds = [f"• `/{n}`: {i['description']}" for n, i in admin_commands if n.startswith('vn')]
+                    vn_pool_cmds = [f"• `/{n}`: {i['description']}" for n, i in admin_commands if n.startswith('vn') or n == 'manage_group_read']
                     verification_cmds = [f"• `/{n}`: {i['description']}" for n, i in admin_commands if n in ['manage_readers', 'manage_verification', 'manage_quiz', 'manage_quiz_backups']]
                     server_cmds = [f"• `/{n}`: {i['description']}" for n, i in admin_commands if n in ['manage_welcome', 'manage_sticky', 'manage_highlights', 'manage_roles']]
                     system_cmds = [f"• `/{n}`: {i['description']}" for n, i in admin_commands if n in ['manage_stop', 'manage_blacklist', 'manage_backups', 'manage_logs', 'manage_purge', 'manage_class_roles']]
@@ -531,6 +531,7 @@ class CommandsCog(commands.Cog):
                     embed.add_field(
                         name="🛠️ Utility Commands",
                         value="`/vn`: Look up a VN across VNDB, EroGamescape, Bangumi, and Jiten\n"
+                              "`/group_read`: View the active group read and progress leaderboard\n"
                               "`/ankileaderboard`: Join the VNCR Anki leaderboard\n"
                               "`/resources`: Access VN Club resource site\n"
                               "`/getvns`: Get links to download visual novels\n"
@@ -676,6 +677,17 @@ class CommandsCog(commands.Cog):
                 "examples": [
                     "/log_vn name:\"Steins;Gate\" duration:\"45m\" characters:5000",
                     "/log_vn name:\"Clannad\" duration:\"30m\""
+                ],
+                "admin_only": False
+            },
+            "log_group_read": {
+                "category": "📝 Core Logging",
+                "usage": "/log_group_read [duration:<time>] [characters:<count>] [completed:<bool>] [rating:<1-10>]",
+                "description": "Log reading or completion for the server's active group read",
+                "details": "Automatically selects the active group-read VN, records immersion time/characters toward the group read, and lets you mark the VN completed with an optional rating and review.",
+                "examples": [
+                    "/log_group_read duration:45m characters:8500",
+                    "/log_group_read completed:true rating:9 comment:\"Great ending!\""
                 ],
                 "admin_only": False
             },
@@ -886,11 +898,31 @@ class CommandsCog(commands.Cog):
                 ],
                 "admin_only": False
             },
+            "group_read": {
+                "category": "🛠️ Utility Commands",
+                "usage": "/group_read",
+                "description": "View the active group read and progress leaderboard",
+                "details": "Displays the current group read VN, start/end dates, scheduled event link, Jiten script stats, group totals, and top readers.",
+                "examples": ["/group_read"],
+                "admin_only": False
+            },
+            "manage_group_read": {
+                "category": "⚙️ Admin Commands",
+                "usage": "/manage_group_read action:<start|end|cancel|status> [vndb_id:<id or url>] [duration_days:<7-365>]",
+                "description": "Start, end, cancel, or inspect group reads and their Discord events",
+                "details": "Starts a group read using the multi-DB vn-window-2 duration estimator (or an explicit duration_days override) and automatically creates a Discord Scheduled Event spanning the reading window.",
+                "examples": [
+                    "/manage_group_read action:start vndb_id:v2016",
+                    "/manage_group_read action:status",
+                    "/manage_group_read action:end"
+                ],
+                "admin_only": True
+            },
             "vn_window": {
                 "category": "⚙️ Admin Commands",
                 "usage": "/vn_window vndb_id:<id or url> [public:<bool>] [lookback_days:<7-365>] [slack:<0-1>] [max_days:<7-365>] [assume_chars_per_hour:<int>] [assume_session_hours:<float>]",
                 "description": "Preview how long a VN would take this server to read",
-                "details": "Estimates a VN-of-the-Month reading window from VNDB's average playtime, jiten's character count and difficulty, and the server's measured reading pace (moji/hour and session length from immersion logs). The result is private (only you can see it) unless you pass public:true. Slack adds headroom (0.25 = 25%); max_days flags VNs that would not fit a cycle. Read-only preview: nothing is scheduled or saved, and every intermediate value is shown so the numbers can be sanity-checked before the vote/cycle machinery is switched on.",
+                "details": "Estimates a VN-of-the-Month reading window by fusing Jiten script length and difficulty, VNDB Japanese-language playtime votes, EroGamescape native playtime & percentiles, VNDB global playtime & stall/drop rates, and the server's measured reading pace (with automatic outlier damping for mismatched editions). Accepts VNDB, EroGamescape, or Bangumi IDs/URLs. The result is private unless you pass public:true.",
                 "examples": [
                     "/vn_window vndb_id:v38511",
                     "/vn_window vndb_id:v17 public:true",
