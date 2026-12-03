@@ -135,6 +135,7 @@ class AniListCog(ListSync, commands.Cog):
 
     SERVICE, SHORT, PREFIX, SOURCE = "AniList", "AniList", "anilist", "anilist"
     WATCHING, COMPLETED = "CURRENT", "COMPLETED"
+    GROUP, LINKS_TABLE = "anilist", "anilist_links"
 
     anilist = app_commands.Group(name="anilist", description="Link your AniList account", guild_only=True)
 
@@ -288,13 +289,12 @@ class AniListCog(ListSync, commands.Cog):
             recent.append(entry)
         return recent
 
-    async def fetch_whole_list(self, user: Dict[str, Any], token: str) -> Optional[Dict[int, int]]:
-        """Every anime on their list -> episodes watched (the starting point when linking)."""
-        link = {"user_id": "linking", "token": token, "broken": 0}
+    async def fetch_all_progress(self, link: Dict[str, Any]) -> Optional[Dict[int, int]]:
+        """Every anime on their list -> episodes watched (the starting point when linking or resuming)."""
         progress: Dict[int, int] = {}
         chunk = 1
         while True:
-            status, data = await self._api(link, WHOLE_LIST_QUERY, {"userId": user["id"], "chunk": chunk})
+            status, data = await self._api(link, WHOLE_LIST_QUERY, {"userId": link["anilist_user_id"], "chunk": chunk})
             if status != 200:
                 return None
             collection = data.get("MediaListCollection") or {}
@@ -391,7 +391,8 @@ class AniListCog(ListSync, commands.Cog):
         if not viewer:
             return False, "AniList didn't accept that code. Please start again with `/anilist link`."
         # Starting point: what's already on their list is NOT logged, only what changes from now on
-        progress = await self.fetch_whole_list(viewer, token)
+        progress = await self.fetch_all_progress(
+            {"user_id": user_id, "token": token, "anilist_user_id": viewer["id"], "broken": 0})
         if progress is None:
             return False, "Couldn't read your AniList list. Please try `/anilist link` again later."
 
@@ -445,7 +446,6 @@ class AniListCog(ListSync, commands.Cog):
         if not link:
             await interaction.response.send_message("No AniList account linked. Use `/anilist link`.", ephemeral=True)
             return
-        seconds, capped = await self.get_daily(link["user_id"], now_utc().date().isoformat())
         lines = [f"Linked to {link['anilist_name']}."]
         if link["broken"]:
             lines.append("⚠️ The AniList login expired, so nothing syncs. Please `/anilist link` again.")
@@ -454,11 +454,30 @@ class AniListCog(ListSync, commands.Cog):
                          "after that, `/anilist link` again.")
         if not self.client_id:
             lines.append("AniList syncing isn't set up in the bot (its AniList client ID is missing).")
-        lines.append(
-            f"Logged from AniList today: {seconds / 3600:.1f}h of {DAILY_CAP_HOURS}h"
-            + (" (cap reached; more AniList updates today are ignored)." if capped else ".")
-        )
+        lines += await self.sync_status_lines(link, interaction.user)
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @anilist.command(name="logs", description="Pause or resume logging the episodes you mark as watched on AniList")
+    @app_commands.describe(action="Pause, or resume")
+    @app_commands.choices(action=[
+        app_commands.Choice(name="Pause", value="pause"),
+        app_commands.Choice(name="Resume", value="resume"),
+    ])
+    async def anilist_logs(self, interaction: discord.Interaction, action: app_commands.Choice[str]):
+        await self.logs_command(interaction, action.value)
+
+    @app_commands.command(name="manage_anilist", description="[ADMIN] Show whether AniList linking works and how many members linked it")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def manage_anilist(self, interaction: discord.Interaction):
+        """Posted for everyone to see: counts only, no names."""
+        perms = getattr(interaction.user, "guild_permissions", None)
+        if not (perms and perms.administrator):
+            await interaction.response.send_message("You need administrator permission for this.", ephemeral=True)
+            return
+        status = ("AniList linking is working." if self.client_id
+                  else "AniList linking isn't set up (the bot's AniList client ID is missing).")
+        await interaction.response.send_message(f"{status}\n{await self.members_line()}")
 
 
 async def setup(bot):

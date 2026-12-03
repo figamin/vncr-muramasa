@@ -13,6 +13,9 @@ which does everything that's the same for both sites:
   shortens) the synced logs from the last UNDO_DAYS days. Logs from before linking never
   affect the other side.
 A member can link only one of the sites at a time, so episodes are never imported twice.
+Members can pause logging from the site (/mal logs, /anilist logs) and resume it later;
+what they change on the site while paused is never logged. Undoing an imported log gives
+its time back to that day's limit. Members with EXTENDED_CAP_ROLE_ID get a bigger limit.
 
 Each site's cog fills in the site-specific parts: logging in, and reading/changing one
 member's list (fetch_recent, get_entry, save_entry, delete_entry, ...).
@@ -37,6 +40,8 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 LOG_CHANNEL_ID = 1415741464545329272   # site -> Discord logs and cap notices go here
 DAILY_CAP_HOURS = 5                   # max anime time per member per day (UTC) from a site
+EXTENDED_CAP_ROLE_ID = 1578043594311340113   # members with this role get the bigger limit below
+EXTENDED_CAP_HOURS = 12
 POLL_MINUTES = 10                     # how often linked lists are checked
 FALLBACK_EPISODE_MINUTES = 24         # when the site doesn't know an episode's length
 UNDO_DAYS = 7                         # removing episodes on the site undoes synced logs this recent
@@ -63,6 +68,13 @@ def now_utc() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def daily_cap_hours(member) -> int:
+    """This member's daily limit for logs coming from a site, in hours."""
+    if any(getattr(role, "id", None) == EXTENDED_CAP_ROLE_ID for role in getattr(member, "roles", []) or []):
+        return EXTENDED_CAP_HOURS
+    return DAILY_CAP_HOURS
+
+
 class ListSync:
     """Mixed into each site's cog (class XCog(ListSync, commands.Cog)). The cog's __init__
     must call ListSync.__init__(self, bot, db_path), and its init_db must call
@@ -76,6 +88,8 @@ class ListSync:
     SOURCE = ""           # meta "source" of imported logs, and the log builder's source
     WATCHING = ""         # the site's "watching" status
     COMPLETED = ""        # the site's "completed" status
+    GROUP = ""            # the slash command group, e.g. "mal" (for /mal link)
+    LINKS_TABLE = ""      # the table of members' links
 
     def __init__(self, bot, db_path: str):
         self.bot = bot
@@ -134,6 +148,10 @@ class ListSync:
         """What to give the anime log builder for an imported anime (ideally its AniList page)."""
         raise NotImplementedError
 
+    async def fetch_all_progress(self, link: Dict[str, Any]) -> Optional[Dict[int, int]]:
+        """Every anime on their list -> episodes watched. None on failure."""
+        raise NotImplementedError
+
     # ---------------- one site per member ----------------
 
     async def other_site_message(self, user_id: str) -> Optional[str]:
@@ -161,7 +179,7 @@ class ListSync:
                 user_id TEXT NOT NULL,
                 day TEXT NOT NULL,
                 seconds INTEGER NOT NULL DEFAULT 0,
-                capped INTEGER NOT NULL DEFAULT 0,
+                capped INTEGER NOT NULL DEFAULT 0,   -- 0, or the limit (hours) they reached that day
                 PRIMARY KEY (user_id, day)
             );
             -- Discord logs synced with the site while linked, so an undo on one side can be
@@ -177,12 +195,29 @@ class ListSync:
                 created_at TEXT NOT NULL,
                 undone INTEGER NOT NULL DEFAULT 0
             );
+            -- Members who paused logging from the site (/mal logs, /anilist logs)
+            CREATE TABLE IF NOT EXISTS {p}_paused (
+                user_id TEXT PRIMARY KEY,
+                since TEXT NOT NULL
+            );
         """)
 
     async def forget_user(self, db, user_id: str):
         """On linking (a new starting point) or unlinking: drop their sync state."""
         await db.execute(f"DELETE FROM {self.PREFIX}_snapshot WHERE user_id = ?", (user_id,))
         await db.execute(f"DELETE FROM {self.PREFIX}_sync WHERE user_id = ?", (user_id,))
+        await db.execute(f"DELETE FROM {self.PREFIX}_paused WHERE user_id = ?", (user_id,))
+
+    async def link_counts(self) -> Tuple[int, int, int]:
+        """(members linked, of those with an expired login, of those who paused logging)."""
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(f"SELECT COUNT(*), COALESCE(SUM(broken), 0) FROM {self.LINKS_TABLE}") as cur:
+                total, expired = await cur.fetchone()
+            async with db.execute(
+                f"SELECT COUNT(*) FROM {self.PREFIX}_paused WHERE user_id IN (SELECT user_id FROM {self.LINKS_TABLE})"
+            ) as cur:
+                (paused,) = await cur.fetchone()
+        return int(total), int(expired), int(paused)
 
     async def get_snapshot(self, user_id: str) -> Dict[int, int]:
         async with aiosqlite.connect(self.db_path) as db:
@@ -199,12 +234,22 @@ class ListSync:
             await db.commit()
 
     async def get_daily(self, user_id: str, day: str) -> Tuple[int, bool]:
+        """(seconds logged from the site that day, whether they reached their limit)."""
+        seconds, reached_hours = await self.get_daily_limit(user_id, day)
+        return seconds, bool(reached_hours)
+
+    async def get_daily_limit(self, user_id: str, day: str) -> Tuple[int, int]:
+        """(seconds logged from the site that day, the limit in hours they reached, or 0)."""
         async with aiosqlite.connect(self.db_path) as db:
             async with db.execute(f"SELECT seconds, capped FROM {self.PREFIX}_daily WHERE user_id = ? AND day = ?", (user_id, day)) as cur:
                 row = await cur.fetchone()
-                return (int(row[0]), bool(row[1])) if row else (0, False)
+        if not row:
+            return 0, 0
+        reached = int(row[1] or 0)
+        return int(row[0]), (DAILY_CAP_HOURS if reached == 1 else reached)   # 1 = reached, from before limits differed
 
-    async def set_daily(self, user_id: str, day: str, seconds: int, capped: bool):
+    async def set_daily(self, user_id: str, day: str, seconds: int, capped: int):
+        """capped: 0, or the limit (hours) they reached."""
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
                 f"INSERT INTO {self.PREFIX}_daily (user_id, day, seconds, capped) VALUES (?, ?, ?, ?) "
@@ -212,6 +257,29 @@ class ListSync:
                 (user_id, day, seconds, int(capped)),
             )
             await db.commit()
+
+    async def refund(self, user_id: str, when: Optional[datetime], seconds: int):
+        """An imported log was undone or shortened: give its time back to that day's limit, and
+        the limit resets, so new episodes on the site are logged again (up to the limit)."""
+        if seconds <= 0 or when is None:
+            return
+        day = (when if when.tzinfo else when.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).date().isoformat()
+        used, _ = await self.get_daily(user_id, day)
+        await self.set_daily(user_id, day, max(0, used - int(seconds)), 0)
+
+    @staticmethod
+    async def logged_time(immersion, activity_id: int) -> Tuple[int, Optional[datetime]]:
+        """(duration in seconds, date) of a Discord log, even one that was just undone."""
+        async with aiosqlite.connect(immersion.db.db_path) as db:
+            async with db.execute("SELECT duration, date FROM immersion_activities WHERE id = ?", (int(activity_id),)) as cur:
+                row = await cur.fetchone()
+        if not row:
+            return 0, None
+        try:
+            when = datetime.fromisoformat(str(row[1])) if row[1] else None
+        except ValueError:
+            when = None
+        return int(row[0] or 0), when
 
     async def add_sync(self, activity_id: int, user_id: str, anime_id: int, start: int, end: int,
                        direction: str, prev_status: Optional[str] = None):
@@ -244,9 +312,111 @@ class ListSync:
                 return [dict(r) for r in await cur.fetchall()]
 
     async def _sync_db(self, sql: str, args: tuple):
+        sql = sql.replace("{sync}", f"{self.PREFIX}_sync").replace("{paused}", f"{self.PREFIX}_paused")
         async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(sql.replace("{sync}", f"{self.PREFIX}_sync"), args)
+            await db.execute(sql, args)
             await db.commit()
+
+    # ---------------- pausing logs from the site ----------------
+
+    async def paused_since(self, user_id: str) -> Optional[str]:
+        async with aiosqlite.connect(self.db_path) as db:
+            async with db.execute(f"SELECT since FROM {self.PREFIX}_paused WHERE user_id = ?", (user_id,)) as cur:
+                row = await cur.fetchone()
+        return row[0] if row else None
+
+    async def set_paused(self, user_id: str):
+        await self._sync_db("INSERT OR REPLACE INTO {paused} (user_id, since) VALUES (?, ?)",
+                            (user_id, now_utc().isoformat()))
+
+    async def resume(self, link: Dict[str, Any]) -> bool:
+        """Resume logging from the site: their list as it is now becomes the starting point,
+        so nothing they changed while paused is logged (or undoes a log). False if their list
+        couldn't be read (they stay paused)."""
+        user_id = link["user_id"]
+        async with self.lock:
+            progress = await self.fetch_all_progress(link)
+            if progress is None:
+                return False
+            async with aiosqlite.connect(self.db_path) as db:
+                await db.execute(f"DELETE FROM {self.PREFIX}_snapshot WHERE user_id = ?", (user_id,))
+                await db.executemany(
+                    f"INSERT INTO {self.PREFIX}_snapshot (user_id, anime_id, episodes) VALUES (?, ?, ?)",
+                    [(user_id, int(anime_id), int(episodes)) for anime_id, episodes in progress.items()],
+                )
+                # Synced logs whose episodes were removed there while paused stay as they are in
+                # Discord, but are no longer tied to the site
+                async with db.execute(
+                    f"SELECT activity_id, anime_id, start_ep, end_ep FROM {self.PREFIX}_sync WHERE user_id = ? AND undone = 0",
+                    (user_id,),
+                ) as cur:
+                    rows = await cur.fetchall()
+                for activity_id, anime_id, start_ep, end_ep in rows:
+                    watched = int(progress.get(int(anime_id), 0))
+                    if start_ep >= watched:
+                        await db.execute(f"UPDATE {self.PREFIX}_sync SET undone = 1 WHERE activity_id = ?", (activity_id,))
+                    elif end_ep > watched:
+                        await db.execute(f"UPDATE {self.PREFIX}_sync SET end_ep = ? WHERE activity_id = ?", (watched, activity_id))
+                await db.execute(f"DELETE FROM {self.PREFIX}_paused WHERE user_id = ?", (user_id,))
+                await db.commit()
+        return True
+
+    async def sync_status_lines(self, link: Dict[str, Any], member) -> List[str]:
+        """For /mal status and /anilist status: paused or not, and today's time against their limit."""
+        lines = []
+        since = await self.paused_since(link["user_id"])
+        if since:
+            lines.append(f"⏸️ Logging from {self.SERVICE} is paused (since {datetime.fromisoformat(since):%d %B %Y}). "
+                         f"Resume it with `/{self.GROUP} logs action:Resume`.")
+        seconds, reached_hours = await self.get_daily_limit(link["user_id"], now_utc().date().isoformat())
+        cap = daily_cap_hours(member)
+        reached = bool(reached_hours) and reached_hours >= cap   # (a bigger limit since = not reached)
+        lines.append(
+            f"Logged from {self.SERVICE} today: {seconds / 3600:.1f}h of {cap}h"
+            + (f" (cap reached; more {self.SHORT} updates today are ignored)." if reached else ".")
+        )
+        return lines
+
+    async def members_line(self) -> str:
+        """For the admin status commands: how many members linked this site (counts only)."""
+        total, expired, paused = await self.link_counts()
+        if not total:
+            return f"No members have linked {self.SERVICE} yet."
+        text = (f"{total} member{'s have' if total != 1 else ' has'} linked {self.SERVICE}: "
+                f"{total - expired} working, {expired} expired")
+        return text + (f", {paused} paused logging." if paused else ".")
+
+    async def logs_command(self, interaction: discord.Interaction, action: str):
+        """/mal logs and /anilist logs: pause or resume logging from the site (only they see it)."""
+        user_id = str(interaction.user.id)
+        link = await self.get_link(user_id)
+        if not link:
+            await interaction.response.send_message(
+                f"No {self.SERVICE} account linked. Use `/{self.GROUP} link`.", ephemeral=True)
+            return
+        paused = await self.paused_since(user_id)
+        if action == "pause":
+            if paused:
+                text = (f"Logging from {self.SERVICE} is already paused. Resume it with "
+                        f"`/{self.GROUP} logs action:Resume`.")
+            else:
+                await self.set_paused(user_id)
+                text = (f"⏸️ Paused. Episodes you mark as watched on {self.SERVICE} won't be logged, and "
+                        f"removing episodes there won't undo logs, until you resume with "
+                        f"`/{self.GROUP} logs action:Resume`. Your `/log_anime` logs are still added to "
+                        f"your {self.SERVICE} list.")
+            await interaction.response.send_message(text, ephemeral=True)
+            return
+        if not paused:
+            await interaction.response.send_message(f"Logging from {self.SERVICE} isn't paused.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        if await self.resume(link):
+            text = (f"▶️ Resumed. Episodes you mark as watched on {self.SERVICE} are logged again. "
+                    "What you changed there while paused isn't logged.")
+        else:
+            text = f"Couldn't read your {self.SERVICE} list, so logging is still paused. Please try again later."
+        await interaction.followup.send(text, ephemeral=True)
 
     # ---------------- Discord -> site ----------------
 
@@ -317,6 +487,9 @@ class ListSync:
                 if row is None:
                     return
                 await self._sync_db("UPDATE {sync} SET undone = 1 WHERE activity_id = ?", (int(activity_id),))
+                immersion = self.bot.get_cog("ImmersionCog")
+                if row["direction"] == "from_list" and immersion is not None:
+                    await self.refund(row["user_id"], *reversed(await self.logged_time(immersion, activity_id)))
                 link = await self.get_link(row["user_id"])
                 if not link or link["broken"] or not self.app_ok():
                     return
@@ -375,13 +548,18 @@ class ListSync:
                 continue   # already gone from Discord
             episodes = int((activity.meta or {}).get("episodes") or 0)
             keep = 0 if watched <= int(row["start_ep"]) else episodes - (int(row["end_ep"]) - watched)
+            imported = row["direction"] == "from_list"
             if keep <= 0:
                 # A plain delete, not _undo_activity: that would take the episodes off the site again
                 await immersion.activity_repo.delete_activity(activity.id, user_id)
                 await self._sync_db("UPDATE {sync} SET undone = 1 WHERE activity_id = ?", (activity.id,))
+                if imported:
+                    await self.refund(user_id, activity.date, activity.duration or 0)
                 changes.append(f"Undid log `{activity.id}`: {activity.name} ({episodes} episodes)")
             else:
                 duration = round((activity.duration or 0) * keep / episodes)
+                if imported:
+                    await self.refund(user_id, activity.date, (activity.duration or 0) - duration)
                 async with aiosqlite.connect(immersion.db.db_path) as db:
                     await db.execute(
                         "UPDATE immersion_activities SET duration = ?, "
@@ -427,16 +605,19 @@ class ListSync:
         guild = channel.guild
         member = guild.get_member(int(link["user_id"]))
         immersion = self.bot.get_cog("ImmersionCog")
-        if immersion is None:
-            return
+        if immersion is None or await self.paused_since(link["user_id"]):
+            return   # (paused: what they change there now is never logged, see resume)
         imported, changes = False, []
+        cap_hours = daily_cap_hours(member)
+        cap_seconds = cap_hours * 3600
         async with self.lock:
             entries = await self.fetch_recent(link)
             if entries is None:
                 return
             snapshot = await self.get_snapshot(link["user_id"])
             day = now_utc().date().isoformat()
-            used, capped = await self.get_daily(link["user_id"], day)
+            used, reached_hours = await self.get_daily_limit(link["user_id"], day)
+            capped = bool(reached_hours) and reached_hours >= cap_hours   # a bigger limit since = room again
             banned = member is not None and hasattr(immersion, "_is_banned_from_logging") \
                 and immersion._is_banned_from_logging(member)
 
@@ -459,7 +640,7 @@ class ListSync:
                     continue
 
                 minutes_each = max(1, int(entry.get("minutes") or FALLBACK_EPISODE_MINUTES))
-                room = DAILY_CAP_HOURS * 3600 - used
+                room = cap_seconds - used
                 fits = min(new_episodes, room // (minutes_each * 60))
                 if fits > 0:
                     title = entry.get("title") or f"{self.SHORT} anime {anime_id}"
@@ -477,7 +658,7 @@ class ListSync:
                     logged = await immersion.activity_repo.get_activity_by_id(activity_id)
                     used += logged.duration if logged is not None else fits * minutes_each * 60
                     imported = True
-                    await self.set_daily(link["user_id"], day, used, False)
+                    await self.set_daily(link["user_id"], day, used, 0)
                     kwargs = {"embed": embed, "view": view}
                     if progress_file:
                         kwargs["file"] = progress_file
@@ -486,11 +667,11 @@ class ListSync:
                     if goals:
                         await channel.send(embed=immersion._build_goal_completion_embed(goals),
                                            allowed_mentions=discord.AllowedMentions.none())
-                if fits < new_episodes or used >= DAILY_CAP_HOURS * 3600:
+                if fits < new_episodes or used >= cap_seconds:
                     capped = True
-                    await self.set_daily(link["user_id"], day, used, True)
+                    await self.set_daily(link["user_id"], day, used, cap_hours)
                     await channel.send(
-                        self.text(CAP_MESSAGE, user=member.mention, hours=DAILY_CAP_HOURS),
+                        self.text(CAP_MESSAGE, user=member.mention, hours=cap_hours),
                         allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member]),
                     )
 
