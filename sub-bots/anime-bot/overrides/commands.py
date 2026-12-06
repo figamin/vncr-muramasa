@@ -23,7 +23,7 @@ from cogs.immersion import ANIME_CLASS_ROLE_DEFINITIONS  # noqa: E402
 # Roles and channels shown in /help, read from the features themselves so they stay in step
 from .consequences import PENALTY_ROLE_ID, REWARD_ROLE_ID, TOP_ROLE_IDS, PENALTY_THRESHOLD_HOURS, REWARD_THRESHOLD_HOURS  # noqa: E402
 from .immersion import LOG_BAN_ROLE_ID  # noqa: E402
-from .list_sync import LOG_CHANNEL_ID as MAL_LOG_CHANNEL_ID, DAILY_CAP_HOURS  # noqa: E402
+from .list_sync import LOG_CHANNEL_ID as MAL_LOG_CHANNEL_ID, DAILY_CAP_HOURS, EXTENDED_CAP_HOURS, EXTENDED_CAP_ROLE_ID  # noqa: E402
 
 
 def _field_chunks(lines, limit=1024):
@@ -325,9 +325,11 @@ class CommandsCog(commands.Cog):
                         value=(
                             "• `/mal link` or `/anilist link`: Link your MyAnimeList or AniList account (one of them)\n"
                             "• `/mal status` or `/anilist status`: See your link and today's synced time\n"
+                            "• `/mal logs` or `/anilist logs`: Pause logging what you mark as watched there, or resume it\n"
                             "• `/mal unlink` or `/anilist unlink`: Stop syncing\n"
                             "Once linked, `/log_anime` also updates your list there, and episodes you mark as "
-                            f"watched there are logged in <#{MAL_LOG_CHANNEL_ID}> (up to {DAILY_CAP_HOURS}h a day). "
+                            f"watched there are logged in <#{MAL_LOG_CHANNEL_ID}> (up to {DAILY_CAP_HOURS}h a day, "
+                            f"{EXTENDED_CAP_HOURS}h with <@&{EXTENDED_CAP_ROLE_ID}>). "
                             "Undoing a synced log removes its episodes there, and removing episodes there "
                             "undoes the synced log."
                         ),
@@ -438,7 +440,7 @@ class CommandsCog(commands.Cog):
                 )
                 embed.add_field(
                     name="Admin",
-                    value="Admin commands and the reward/penalty roles: `/help category:admin` (admins only)",
+                    value="Admin commands and the reward/penalty roles: `/help category:admin`",
                     inline=False
                 )
                 embed.add_field(
@@ -460,12 +462,8 @@ class CommandsCog(commands.Cog):
             await interaction.followup.send("An error occurred while generating help. Please try again.", ephemeral=True)
 
     async def _admin_help(self, interaction: discord.Interaction):
-        """Admin section of /help: only admins can open it, and only they see it."""
-        perms = getattr(interaction.user, "guild_permissions", None)
-        if not (perms and perms.administrator):
-            await interaction.response.send_message("This section is for admins.", ephemeral=True)
-            return
-
+        """Admin section of /help: anyone can open it, and it's posted for everyone to see.
+        (Using the admin commands still needs administrator permission.)"""
         embed = discord.Embed(title="📖 Help: Admin", color=discord.Color.dark_red())
 
         # Every admin-only command the bot has (read from the bot, so the list is always current)
@@ -510,13 +508,14 @@ class CommandsCog(commands.Cog):
                 f"• Monthly leaderboard (top 3 anime time): {top_lines}\n"
                 f"• {REWARD_THRESHOLD_HOURS}h+ logged in a month (reward): {role_text(REWARD_ROLE_ID)}\n"
                 f"• Under {PENALTY_THRESHOLD_HOURS}h logged in a month (punishment): {role_text(PENALTY_ROLE_ID)}\n"
-                f"• Logging ban (can't use /log_anime, MAL/AniList updates not counted): {role_text(LOG_BAN_ROLE_ID)}"
+                f"• Logging ban (can't use /log_anime, MAL/AniList updates not counted): {role_text(LOG_BAN_ROLE_ID)}\n"
+                f"• {EXTENDED_CAP_HOURS}h a day from MAL/AniList instead of {DAILY_CAP_HOURS}h: {role_text(EXTENDED_CAP_ROLE_ID)}"
                 f"{status}"
             ),
             inline=False,
         )
-        embed.set_footer(text="LJTA • Admin Help (only you can see this)")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        embed.set_footer(text="LJTA • Admin Help (the commands need administrator permission)")
+        await interaction.response.send_message(embed=embed)
 
 async def setup(bot):
     await bot.add_cog(CommandsCog(bot))

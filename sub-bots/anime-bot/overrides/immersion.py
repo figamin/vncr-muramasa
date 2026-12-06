@@ -33,6 +33,7 @@ from datetime import datetime, timezone, timedelta
 import sys
 from pathlib import Path
 from typing import Dict, Any, Optional, Union, List, Tuple
+import copy
 import logging
 import asyncio
 
@@ -45,7 +46,6 @@ from cogs.immersion import (
     DEFAULT_SPECIAL_RANK_ROLES,
     ANIME_CLASS_ROLE_DEFINITIONS,
     UndoLogButton,
-    DATE_FORMAT_HELP,
     _format_duration_value,
     _format_hours_display,
 )
@@ -54,6 +54,9 @@ from utils.immersion_repository import ActivityRepository, GoalRepository, UserR
 from utils.immersion_services import UserTimeService, GoalService, GuildRepository
 from utils.immersion_media import MediaSearcher
 from utils.immersion_models import Activity, ActivityType, MediaType
+
+# The anime bot only accepts logs from the current month (see _validate_log_date)
+ANIME_DATE_HELP = "Date of activity, e.g. 'yesterday', '-2', '12/1'. Defaults to today. This month only."
 
 # Members with this role can't use /log_anime (the only command that logs anime)
 LOG_BAN_ROLE_ID = 1570445186394226709
@@ -94,6 +97,17 @@ class ImmersionCog(ParentImmersionCog):
         self.role_sync_lock = asyncio.Lock()
         self._initial_sync_task = None
         
+        # Every /log_* command here only accepts this month: say so in its date hint, and only
+        # suggest this month's days. (Changes this cog's own copies of the commands only, so
+        # the main bot keeps its 7-day hint.)
+        for command in self.__cog_app_commands__:
+            params = getattr(command, "_params", None)
+            if command.name.startswith("log_") and params and "date" in params:
+                date_param = copy.copy(params["date"])
+                date_param.description = app_commands.locale_str(ANIME_DATE_HELP)
+                date_param.autocomplete = ImmersionCog._month_date_autocomplete
+                params["date"] = date_param
+
         logger.info("LJTA Immersion Cog initialized - using anime time for role progression")
     
     async def cog_load(self):
@@ -126,6 +140,33 @@ class ImmersionCog(ParentImmersionCog):
             self.bot.dispatch("anime_log_changed", interaction.guild, actor)
         return await super()._sync_roles_and_notify(interaction, source, actor)
 
+    # ---------------- logs only for the current month ----------------
+
+    async def _validate_log_date(self, activity_date: datetime, user_tz) -> Optional[str]:
+        """Anime bot: only dates in the current month (in the member's timezone, like the
+        main bot's 7-day rule), up to 1 day ahead. Error message, or None if allowed."""
+        now_local = datetime.now(timezone.utc).astimezone(user_tz)
+        day = activity_date.astimezone(user_tz).date()
+        if (day.year, day.month) < (now_local.year, now_local.month):
+            return (f"❌ You can only log what you watched this month (since {now_local:%B} 1). "
+                    "Please keep your logs current.")
+        if (day - now_local.date()).days > 1:
+            return "❌ Cannot log activities more than 1 day in the future."
+        return None
+
+    async def _month_date_autocomplete(self, interaction: discord.Interaction, current: str):
+        """The usual date suggestions (today, yesterday, ...), only the ones in this month."""
+        choices = await ParentImmersionCog._date_autocomplete(self, interaction, current)
+        try:
+            guild_id = str(interaction.guild_id) if interaction.guild_id else None
+            user_tz = await self.time_service.get_time_location(str(interaction.user.id), guild_id)
+        except Exception:
+            user_tz = timezone.utc
+        month = datetime.now(user_tz).strftime("%Y-%m")
+        return [choice for choice in choices if str(choice.value).startswith(month)]
+
+    _month_date_autocomplete.pass_command_binding = True   # called with the cog, like a method
+
     # ---------------- logging ban ----------------
 
     @staticmethod
@@ -140,10 +181,10 @@ class ImmersionCog(ParentImmersionCog):
         name="Name of the anime",
         episodes="Number of episodes watched, or 'complete' to log the episodes you haven't logged yet",
         episode_duration="Duration per episode in minutes (default: 24)",
-        date=DATE_FORMAT_HELP,
+        date=ANIME_DATE_HELP,
         comment="Optional comment or note about this log entry"
     )
-    @app_commands.autocomplete(date=ParentImmersionCog._date_autocomplete)
+    @app_commands.autocomplete(date=_month_date_autocomplete)
     async def log_anime(self, interaction: discord.Interaction, name: str,
                         episodes: str, episode_duration: int = 24, date: str = None, comment: str = None):
         """Log anime watching, unless the member has the logging-ban role."""

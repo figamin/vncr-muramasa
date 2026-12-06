@@ -107,6 +107,7 @@ class MalCog(ListSync, commands.Cog):
 
     SERVICE, SHORT, PREFIX, SOURCE = "MyAnimeList", "MAL", "mal", "myanimelist"
     WATCHING, COMPLETED = "watching", "completed"
+    GROUP, LINKS_TABLE = "mal", "mal_links"
 
     mal = app_commands.Group(name="mal", description="Link your MyAnimeList account", guild_only=True)
 
@@ -248,7 +249,10 @@ class MalCog(ListSync, commands.Cog):
         if not (perms and perms.administrator):
             await interaction.response.send_message("You need administrator permission for this.", ephemeral=True)
             return
-        await interaction.response.defer(ephemeral=True)   # only the admin sees this, secret included
+        # Connecting and disconnecting are only shown to the admin (the secret is involved);
+        # the status is posted for everyone to see
+        private = action.value != "status"
+        await interaction.response.defer(ephemeral=private)
         guild_id = str(interaction.guild_id)
 
         if action.value == "connect":
@@ -288,9 +292,9 @@ class MalCog(ListSync, commands.Cog):
             elif self.app_broken or not self.client_secret:
                 reply = "⚠️ MyAnimeList's connection has expired (the secret no longer works). Run `/manage_mal action:Connect` with the current Client Secret."
             else:
-                links = await self.all_links()
-                reply = f"MyAnimeList is connected in this server and working. {len(links)} members have a working link."
-        await interaction.followup.send(reply, ephemeral=True)
+                reply = "MyAnimeList is connected in this server and working."
+            reply += "\n" + await self.members_line()
+        await interaction.followup.send(reply, ephemeral=private)
 
     async def cog_unload(self):
         self.poll.cancel()
@@ -588,7 +592,6 @@ class MalCog(ListSync, commands.Cog):
         if not link:
             await interaction.response.send_message("No MyAnimeList account linked. Use `/mal link`.", ephemeral=True)
             return
-        seconds, capped = await self.get_daily(link["user_id"], now_utc().date().isoformat())
         lines = [f"Linked to {link['mal_name']}."]
         if link["broken"]:
             lines.append("⚠️ The MyAnimeList login expired, so nothing syncs. Please `/mal link` again.")
@@ -596,11 +599,17 @@ class MalCog(ListSync, commands.Cog):
             lines.append("⚠️ MyAnimeList syncing is paused in this server: its MAL connection has expired. An admin needs to run `/manage_mal` again.")
         elif not self.guild_ready(interaction.guild_id):
             lines.append("MyAnimeList isn't connected in this server, so nothing syncs here.")
-        lines.append(
-            f"Logged from MyAnimeList today: {seconds / 3600:.1f}h of {DAILY_CAP_HOURS}h"
-            + (" (cap reached; more MAL updates today are ignored)." if capped else ".")
-        )
+        lines += await self.sync_status_lines(link, interaction.user)
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    @mal.command(name="logs", description="Pause or resume logging the episodes you mark as watched on MyAnimeList")
+    @app_commands.describe(action="Pause, or resume")
+    @app_commands.choices(action=[
+        app_commands.Choice(name="Pause", value="pause"),
+        app_commands.Choice(name="Resume", value="resume"),
+    ])
+    async def mal_logs(self, interaction: discord.Interaction, action: app_commands.Choice[str]):
+        await self.logs_command(interaction, action.value)
 
     # ---------------- what list_sync.ListSync needs from MAL ----------------
 
@@ -668,6 +677,12 @@ class MalCog(ListSync, commands.Cog):
 
     async def import_name(self, anime_id: int, title: str) -> str:
         return await self.anilist_name(anime_id, title)
+
+    async def fetch_all_progress(self, link: Dict[str, Any]) -> Optional[Dict[int, int]]:
+        entries = await self.fetch_list(link, all_pages=True)
+        if entries is None:
+            return None
+        return {int(e["node"]["id"]): int((e.get("list_status") or {}).get("num_episodes_watched") or 0) for e in entries}
 
     # Older names (mal-test.py uses them)
     push_to_mal = ListSync.push_to_list
