@@ -2,8 +2,9 @@
 
 Listens for kizuna webhook posts in any channel, parses
 its log embed, looks up the linked discord user, and auto-logs the activity by
-calling ImmersionCog.build_vn_log. The bot replies to the kizuna message with
-the same "Visual Novel Activity Logged!" embed produced by /log_vn.
+calling ImmersionCog.build_vn_log. Muramasa posts its own "Visual Novel Activity
+Logged!" (or "Group Read Logged!") embed attributed to the member and deletes
+the original kizuna webhook message, as well as any kizuna daily summary posts.
 """
 
 import logging
@@ -25,6 +26,13 @@ _KIZUNA_TITLE_RE = re.compile(
 _VNDB_URL_RE = re.compile(r"https?://vndb\.org/(v\d+)", re.IGNORECASE)
 _DURATION_HMS_RE = re.compile(r"^\s*(\d{1,3}):(\d{1,2}):(\d{1,2})\s*$")
 _DURATION_MS_RE = re.compile(r"^\s*(\d{1,3}):(\d{1,2})\s*$")
+_KIZUNA_SUMMARY_PHRASES = (
+    "daily summary",
+    "daily recap",
+    "daily stats",
+    "daily report",
+    "summary for",
+)
 
 
 def _parse_hms(value: str) -> int:
@@ -90,6 +98,7 @@ class KizunaCog(commands.Cog):
         # Per-bot-run dedup so the unlinked-user hint posts at most once per
         # kizuna username. Reset on cog reload (acceptable trade-off).
         self._unlinked_hint_seen: Set[str] = set()
+        self._known_kizuna_webhook_ids: Set[int] = set()
 
     @app_commands.command(
         name="kizuna",
@@ -216,18 +225,60 @@ class KizunaCog(commands.Cog):
             ephemeral=True,
         )
 
+    def _is_kizuna_webhook(self, message: discord.Message) -> bool:
+        if message.webhook_id is None:
+            return False
+        if message.webhook_id in self._known_kizuna_webhook_ids:
+            return True
+        author_name = (getattr(message.author, "name", "") or "").lower()
+        if "kizuna" in author_name:
+            return True
+        if "kizuna-texthooker-ui.app" in (message.content or "").lower():
+            return True
+        for embed in message.embeds:
+            candidates = [
+                embed.url,
+                embed.title,
+                embed.description,
+                getattr(embed.footer, "text", None) if embed.footer else None,
+                getattr(embed.author, "name", None) if embed.author else None,
+                getattr(embed.author, "url", None) if embed.author else None,
+            ]
+            for val in candidates:
+                if val and ("kizuna-texthooker-ui.app" in val.lower() or "kizuna" in val.lower()):
+                    return True
+        return False
+
+    def _is_kizuna_daily_summary(self, message: discord.Message) -> bool:
+        if not self._is_kizuna_webhook(message):
+            return False
+        parts: List[str] = [message.content or ""]
+        for embed in message.embeds:
+            parts.append(embed.title or "")
+            parts.append(embed.description or "")
+            if embed.footer and embed.footer.text:
+                parts.append(embed.footer.text)
+        haystack = "\n".join(parts).lower()
+        return any(phrase in haystack for phrase in _KIZUNA_SUMMARY_PHRASES)
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
         # Only webhook posts are parsed; a kizuna-shaped embed from a member or
         # another bot is ignored.
         if message.webhook_id is None:
             return
-        if not message.embeds:
-            return
-        parsed = _parse_kizuna_embed(message.embeds[0])
-        if not parsed:
-            return
-        await self._handle_kizuna_log(message, parsed)
+        if message.embeds:
+            parsed = _parse_kizuna_embed(message.embeds[0])
+            if parsed:
+                self._known_kizuna_webhook_ids.add(message.webhook_id)
+                await self._handle_kizuna_log(message, parsed)
+                return
+        if self._is_kizuna_daily_summary(message):
+            try:
+                await message.delete()
+                logger.info("Deleted kizuna daily summary webhook message %s", message.id)
+            except (discord.Forbidden, discord.HTTPException) as exc:
+                logger.warning("Could not delete kizuna daily summary message %s: %s", message.id, exc)
 
     async def _handle_kizuna_log(self, message: discord.Message, parsed: Dict[str, Any]) -> None:
         kizuna_username = parsed["kizuna_username"]
@@ -292,14 +343,25 @@ class KizunaCog(commands.Cog):
             logger.error("Error auto-logging kizuna webhook: %s", e, exc_info=True)
             return
 
+        member = guild.get_member(int(discord_user_id))
+        if member is not None:
+            embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
+        else:
+            embed.set_author(name=kizuna_username)
+
         try:
             if progress_file:
-                await message.reply(embed=embed, view=view, mention_author=False, file=progress_file)
+                await message.channel.send(embed=embed, view=view, file=progress_file)
             else:
-                await message.reply(embed=embed, view=view, mention_author=False)
+                await message.channel.send(embed=embed, view=view)
         except (discord.Forbidden, discord.HTTPException) as exc:
-            logger.warning("Failed to reply to kizuna webhook: %s", exc)
+            logger.warning("Failed to post kizuna log embed: %s", exc)
             return
+
+        try:
+            await message.delete()
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            logger.warning("Could not delete kizuna webhook message %s: %s", message.id, exc)
 
         if completed_goals:
             try:
@@ -308,7 +370,6 @@ class KizunaCog(commands.Cog):
             except Exception as exc:
                 logger.warning("Failed to send goal completion notification: %s", exc)
 
-        member = guild.get_member(int(discord_user_id))
         if member is not None:
             try:
                 await immersion_cog._sync_roles_for_member(
