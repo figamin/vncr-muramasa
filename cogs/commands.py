@@ -673,21 +673,10 @@ class CommandsCog(commands.Cog):
                 "category": "📝 Core Logging",
                 "usage": "/log_vn name:<vn_name> [duration:<time>] [characters:<count>]",
                 "description": "Log visual novel reading with optional character counts",
-                "details": "Supply duration to prioritize time tracking. If you also include character counts, the embed will show your actual reading speed.",
+                "details": "Supply duration to prioritize time tracking. If you also include character counts, the embed will show your actual reading speed. Logging the server's active group-read VN automatically records and displays your group-read progress.",
                 "examples": [
                     "/log_vn name:\"Steins;Gate\" duration:\"45m\" characters:5000",
                     "/log_vn name:\"Clannad\" duration:\"30m\""
-                ],
-                "admin_only": False
-            },
-            "log_group_read": {
-                "category": "📝 Core Logging",
-                "usage": "/log_group_read [duration:<time>] [characters:<count>] [completed:<bool>] [rating:<1-10>]",
-                "description": "Log reading or completion for the server's active group read",
-                "details": "Automatically selects the active group-read VN, records immersion time/characters toward the group read, and lets you mark the VN completed with an optional rating and review.",
-                "examples": [
-                    "/log_group_read duration:45m characters:8500",
-                    "/log_group_read completed:true rating:9 comment:\"Great ending!\""
                 ],
                 "admin_only": False
             },

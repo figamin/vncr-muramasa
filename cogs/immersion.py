@@ -1494,6 +1494,18 @@ class ImmersionCog(commands.Cog):
         vn_context = await self._build_vn_context(name)
         display_name = (vn_context.get("display_name") or name or "").strip() or name
 
+        group_read_cycle: Optional[Dict[str, Any]] = None
+        vn_of_month_cog = self.bot.get_cog("VnOfMonthCog")
+        if guild_id and vn_of_month_cog is not None and hasattr(vn_of_month_cog, "find_active_cycle_for_vn"):
+            try:
+                group_read_cycle = await vn_of_month_cog.find_active_cycle_for_vn(
+                    int(guild_id),
+                    vn_context.get("vndb_id"),
+                    display_name=display_name,
+                )
+            except Exception as exc:
+                logger.warning("Failed checking active group read for VN log: %s", exc)
+
         activity = Activity(
             user_id=user_id,
             guild_id=guild_id,
@@ -1518,6 +1530,11 @@ class ImmersionCog(commands.Cog):
         if extra_meta:
             for meta_key, meta_value in extra_meta.items():
                 activity.set_meta(meta_key, meta_value)
+
+        if group_read_cycle:
+            activity.set_meta("group_read", True)
+            activity.set_meta("group_read_cycle_id", int(group_read_cycle["id"]))
+            activity.set_meta("group_read_title", group_read_cycle["title"])
 
         activity_id = await self.activity_repo.create_activity(activity)
         if not activity_id:
@@ -1651,6 +1668,19 @@ class ImmersionCog(commands.Cog):
 
         if comment:
             embed.add_field(name="💭 Comment", value=comment, inline=False)
+
+        if group_read_cycle and vn_of_month_cog is not None:
+            try:
+                jiten_dict = vn_context.get("jiten") or {}
+                jiten_chars = int(jiten_dict.get("character_count") or 0) or None
+                await vn_of_month_cog.decorate_vn_log_embed(
+                    embed,
+                    group_read_cycle,
+                    user_id,
+                    jiten_char_count=jiten_chars,
+                )
+            except Exception as exc:
+                logger.warning("Failed decorating VN log embed with group read info: %s", exc)
 
         embed.set_footer(text=f"Activity ID: {activity_id}")
 

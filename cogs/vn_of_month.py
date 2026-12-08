@@ -4,9 +4,10 @@ Provides:
 * ``/vn_window`` — admin preview of the ``vn-window-2`` reading-window estimator.
 * ``/manage_group_read`` — start/end/cancel/inspect group reads and automatically
   create a Discord Scheduled Event spanning the estimated reading duration.
-* ``/log_group_read`` — special logging command that auto-selects the active
-  group-read VN, logs sessions into ``immersion_activities``, and tracks completions.
 * ``/group_read`` — view the server's active group read(s) and leaderboard.
+
+Note: ``/log_vn`` automatically detects when you log the active group-read VN
+and displays group-read progress on the log embed.
 """
 
 import asyncio
@@ -275,7 +276,7 @@ class VnOfMonthCog(commands.Cog):
             desc_lines.append(f"Estimated reading time: ~{format_hours(estimated_hours)}.")
         desc_lines.extend([
             f"VNDB: https://vndb.org/{vndb_id}",
-            "Log your sessions with /log_group_read!",
+            "Log your sessions with /log_vn!",
         ])
 
         try:
@@ -558,173 +559,63 @@ class VnOfMonthCog(commands.Cog):
                 choices.append(app_commands.Choice(name=label, value=int(c["id"])))
         return choices[:25]
 
-    async def _group_read_date_autocomplete(
-        self, interaction: discord.Interaction, current: str
-    ) -> List[app_commands.Choice[str]]:
-        immersion = self.bot.get_cog("ImmersionCog")
-        if immersion is not None and hasattr(immersion, "_date_autocomplete"):
-            return await immersion._date_autocomplete(interaction, current)
-        return []
-
     # ------------------------------------------------------------------
-    # /log_group_read (user logging + completion)
+    # Group read lookup & embed decoration for /log_vn
     # ------------------------------------------------------------------
 
-    @app_commands.command(
-        name="log_group_read",
-        description="Log reading time or mark completion for the server's active group read",
-    )
-    @app_commands.describe(
-        duration="Reading time (formats: 30m, 1h30m, 1.5h, or 90 for minutes)",
-        characters="Number of characters read (optional)",
-        completed="Mark this group read VN as completed",
-        rating="Optional rating (1-10) when marking completed",
-        date="Date of activity (defaults to today; last 7 days)",
-        comment="Optional note or review for this log / completion",
-        cycle="Active group read cycle (auto-selects the current one if omitted)",
-    )
-    @app_commands.autocomplete(
-        cycle=_group_read_cycle_autocomplete,
-        date=_group_read_date_autocomplete,
-    )
-    @app_commands.guild_only()
-    async def log_group_read(
+    async def find_active_cycle_for_vn(
         self,
-        interaction: discord.Interaction,
-        duration: Optional[str] = None,
-        characters: Optional[app_commands.Range[int, 1, 10_000_000]] = None,
-        completed: Optional[bool] = False,
-        rating: Optional[app_commands.Range[float, 1.0, 10.0]] = None,
-        date: Optional[str] = None,
-        comment: Optional[str] = None,
-        cycle: Optional[int] = None,
-    ):
-        if duration is None and characters is None and not completed:
-            await interaction.response.send_message(
-                "❌ Provide `duration`, `characters`, or set `completed:true` to log a group read.",
-                ephemeral=True,
-            )
-            return
-
-        if comment and len(comment) > 1024:
-            await interaction.response.send_message(
-                f"❌ Comment is too long ({len(comment)} characters; max 1024).",
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.defer()
-
-        guild_id = interaction.guild_id
-        user_id = str(interaction.user.id)
-
-        active_cycles = await self._resolve_active_cycles(guild_id)
+        guild_id: int,
+        vndb_id: Optional[str],
+        display_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Return the active group-read cycle matching *vndb_id* or *display_name*, if any."""
+        active_cycles = await self._resolve_active_cycles(int(guild_id))
         if not active_cycles:
-            await interaction.followup.send(
-                "❌ There is no active group read on this server right now. "
-                "Ask an admin to start one with `/manage_group_read action:start`.",
-                ephemeral=True,
-            )
-            return
+            return None
 
-        selected_cycle: Optional[Dict[str, Any]] = None
-        if cycle is not None:
-            selected_cycle = next((c for c in active_cycles if int(c["id"]) == int(cycle)), None)
-            if selected_cycle is None:
-                await interaction.followup.send(
-                    f"❌ Group read cycle `#{cycle}` is not active in this server.",
-                    ephemeral=True,
-                )
-                return
+        if vndb_id:
+            target_vndb = vndb_id.strip().lower()
+            for cycle in active_cycles:
+                if (cycle.get("vndb_id") or "").strip().lower() == target_vndb:
+                    return cycle
+            return None
+
+        if display_name:
+            target_name = display_name.strip().casefold()
+            for cycle in active_cycles:
+                if (cycle.get("title") or "").strip().casefold() == target_name:
+                    return cycle
+
+        return None
+
+    async def decorate_vn_log_embed(
+        self,
+        embed: discord.Embed,
+        cycle: Dict[str, Any],
+        user_id: str,
+        jiten_char_count: Optional[int] = None,
+    ) -> None:
+        """Update *embed* title and add the Group Read progress field for *cycle*."""
+        embed.title = f"📖 Group Read Logged — {cycle['title']}"[:256]
+
+        cycle_id = int(cycle["id"])
+        if jiten_char_count:
+            progress, completion_row = await asyncio.gather(
+                self.db.get_group_read_progress(cycle_id),
+                self.db.get_group_read_completion(cycle_id, user_id),
+            )
+            char_count = int(jiten_char_count)
         else:
-            selected_cycle = active_cycles[0]
-
-        immersion = self.bot.get_cog("ImmersionCog")
-        if immersion is None:
-            await interaction.followup.send(
-                "❌ Immersion tracking cog is currently unavailable.",
-                ephemeral=True,
+            progress, completion_row, jiten_info = await asyncio.gather(
+                self.db.get_group_read_progress(cycle_id),
+                self.db.get_group_read_completion(cycle_id, user_id),
+                self._jiten_data(cycle["vndb_id"]),
             )
-            return
-
-        logged_session = duration is not None or characters is not None
-        view: Optional[discord.ui.View] = None
-        progress_file: Optional[discord.File] = None
-        completed_goals: list = []
-
-        if logged_session:
-            duration_seconds = 0
-            if duration is not None:
-                try:
-                    duration_seconds = immersion._parse_duration(duration)
-                except ValueError as exc:
-                    await interaction.followup.send(f"❌ {exc}", ephemeral=True)
-                    return
-
-            activity_date = datetime.now(timezone.utc)
-            if date:
-                try:
-                    activity_date = await immersion.time_service.parse_user_datetime(
-                        user_id, str(guild_id), date
-                    )
-                except ValueError as exc:
-                    await interaction.followup.send(f"❌ Invalid date format: {exc}", ephemeral=True)
-                    return
-
-            try:
-                _, embed, view, completed_goals, progress_file = await immersion.build_vn_log(
-                    user_id=user_id,
-                    guild_id=str(guild_id),
-                    name=selected_cycle["vndb_id"],
-                    characters=characters,
-                    duration_seconds=duration_seconds,
-                    activity_date=activity_date,
-                    comment=comment,
-                    extra_meta={
-                        "group_read": True,
-                        "group_read_cycle_id": int(selected_cycle["id"]),
-                        "group_read_title": selected_cycle["title"],
-                    },
-                )
-            except ValueError as exc:
-                await interaction.followup.send(f"❌ {exc}", ephemeral=True)
-                return
-
-            embed.title = f"📖 Group Read Logged — {selected_cycle['title']}"[:256]
-        else:
-            embed = discord.Embed(
-                title=f"🎉 Group Read Completed — {selected_cycle['title']}"[:256],
-                color=discord.Color.gold(),
-                timestamp=datetime.now(timezone.utc),
-            )
-            if rating is not None:
-                embed.add_field(name="⭐ Rating", value=f"{rating:g}/10", inline=True)
-            if comment:
-                embed.add_field(name="💭 Review", value=comment, inline=False)
-            view = discord.ui.View(timeout=None)
-            view.add_item(discord.ui.Button(
-                label="VNDB",
-                style=discord.ButtonStyle.link,
-                url=f"https://vndb.org/{selected_cycle['vndb_id']}",
-            ))
-
-        if completed:
-            await self.db.mark_group_read_completed(
-                int(selected_cycle["id"]),
-                str(guild_id),
-                user_id,
-                rating=rating,
-                review=comment,
-            )
-
-        progress, completion_row, jiten_info = await asyncio.gather(
-            self.db.get_group_read_progress(int(selected_cycle["id"])),
-            self.db.get_group_read_completion(int(selected_cycle["id"]), user_id),
-            self._jiten_data(selected_cycle["vndb_id"]),
-        )
+            char_count = int(jiten_info.character_count) if jiten_info and jiten_info.character_count else 0
 
         user_entry = next(
-            (r for r in progress.get("leaderboard", []) if str(r.get("user_id")) == user_id),
+            (r for r in progress.get("leaderboard", []) if str(r.get("user_id")) == str(user_id)),
             None,
         )
         user_secs = int((user_entry or {}).get("duration") or 0)
@@ -734,46 +625,34 @@ class VnOfMonthCog(commands.Cog):
         gr_lines = [
             f"**Your Cycle Total:** {_format_duration_compact(user_secs)} • {user_chars:,} chars ({user_logs} logs)"
         ]
-        if jiten_info and jiten_info.character_count > 0 and user_chars > 0:
-            pct = min(100.0, (user_chars / jiten_info.character_count) * 100.0)
+        if char_count > 0 and user_chars > 0:
+            pct = min(100.0, (user_chars / char_count) * 100.0)
             gr_lines.append(
-                f"**Script Progress:** {pct:.1f}% of {jiten_info.character_count:,} chars"
+                f"**Script Progress:** {pct:.1f}% of {char_count:,} chars"
             )
 
-        end_dt = _parse_iso_dt(selected_cycle.get("end_date"))
+        end_dt = _parse_iso_dt(cycle.get("end_date"))
         if end_dt:
             gr_lines.append(f"**Window Ends:** <t:{int(end_dt.timestamp())}:R>")
 
         comp_count = len(progress.get("completions") or [])
         part_count = int(progress.get("participant_count") or 0)
-        gr_lines.append(f"**Group:** {part_count} reader{'s' if part_count != 1 else ''} • {comp_count} completed")
+        gr_lines.append(
+            f"**Group:** {part_count} reader{'s' if part_count != 1 else ''} • {comp_count} completed"
+        )
 
-        if completed or completion_row:
-            r_val = rating if rating is not None else (completion_row or {}).get("rating")
+        if completion_row:
+            r_val = completion_row.get("rating")
             badge = "✅ **Completed!**"
             if r_val is not None:
                 badge += f" (Rated {float(r_val):g}/10)"
             gr_lines.append(badge)
 
         embed.add_field(
-            name=f"📖 Group Read #{selected_cycle['id']}",
+            name=f"📖 Group Read #{cycle['id']}",
             value="\n".join(gr_lines)[:1024],
             inline=False,
         )
-
-        if progress_file:
-            await interaction.followup.send(embed=embed, view=view, file=progress_file)
-        else:
-            await interaction.followup.send(embed=embed, view=view)
-
-        if logged_session:
-            if completed_goals:
-                await immersion._notify_goal_completions(interaction, completed_goals)
-            await immersion._sync_roles_and_notify(
-                interaction,
-                source="activity_log",
-                actor=interaction.user,
-            )
 
     # ------------------------------------------------------------------
     # /group_read (public status & progress leaderboard)
@@ -861,7 +740,7 @@ class VnOfMonthCog(commands.Cog):
         else:
             embed.add_field(
                 name="🏆 Progress Leaderboard",
-                value="No logs yet! Use `/log_group_read` to record your first session.",
+                value="No logs yet! Use `/log_vn` to record your first session.",
                 inline=False,
             )
 
@@ -891,7 +770,7 @@ class VnOfMonthCog(commands.Cog):
                 url=jiten_deck_url(jiten_info.deck_id),
             ))
 
-        embed.set_footer(text=f"Cycle #{cycle['id']} · Log with /log_group_read")
+        embed.set_footer(text=f"Cycle #{cycle['id']} · Log with /log_vn")
         await interaction.followup.send(embed=embed, view=view)
 
     # ------------------------------------------------------------------
@@ -1083,7 +962,7 @@ class VnOfMonthCog(commands.Cog):
                     f"(Confidence: **{estimate.confidence}**)\n"
                     if estimated_hours and estimate else ""
                 )
-                + "Log sessions with `/log_group_read`!"
+                + "Log sessions with `/log_vn`!"
             ),
             color=discord.Color.green(),
             timestamp=start_dt,
