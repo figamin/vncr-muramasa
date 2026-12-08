@@ -897,13 +897,14 @@ class CommandsCog(commands.Cog):
             },
             "manage_group_read": {
                 "category": "⚙️ Admin Commands",
-                "usage": "/manage_group_read action:<start|end|cancel|status> [vndb_id:<id or url>] [duration_days:<7-365>]",
+                "usage": "/manage_group_read action:<start|end|cancel|status|set_start_number> [vndb_id:<id or url>] [duration_days:<7-365>] [start_number:<1-10000>]",
                 "description": "Start, end, cancel, or inspect group reads and their Discord events",
                 "details": "Starts a group read using the multi-DB vn-window-2 duration estimator (or an explicit duration_days override) and automatically creates a Discord Scheduled Event spanning the reading window.",
                 "examples": [
                     "/manage_group_read action:start vndb_id:v2016",
                     "/manage_group_read action:status",
-                    "/manage_group_read action:end"
+                    "/manage_group_read action:end",
+                    "/manage_group_read action:set_start_number start_number:14"
                 ],
                 "admin_only": True
             },

@@ -45,6 +45,8 @@ from utils.vndb_client import VNDBClient
 logger = logging.getLogger(__name__)
 
 _CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
+DEFAULT_GROUP_READ_START_NUMBER = 14
+GROUP_READ_START_NUMBER_KEY = "group_read_start_number"
 
 
 def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
@@ -81,6 +83,43 @@ class VnOfMonthCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.db = Database()
+
+    def _get_start_number(self, guild_id: Any) -> int:
+        if guild_id is None:
+            return DEFAULT_GROUP_READ_START_NUMBER
+        cfg = getattr(self.bot, "config", None)
+        if isinstance(cfg, dict):
+            guild_cfg = (cfg.get("guilds") or {}).get(str(guild_id)) or {}
+            raw = guild_cfg.get(GROUP_READ_START_NUMBER_KEY)
+            if raw is not None:
+                try:
+                    val = int(raw)
+                    if val >= 1:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+        return DEFAULT_GROUP_READ_START_NUMBER
+
+    def _set_start_number(self, guild_id: Any, start_number: int) -> None:
+        cfg = getattr(self.bot, "config", None)
+        if not isinstance(cfg, dict):
+            cfg = {"guilds": {}}
+            self.bot.config = cfg
+        guilds = cfg.setdefault("guilds", {})
+        guilds.setdefault(str(guild_id), {})[GROUP_READ_START_NUMBER_KEY] = int(start_number)
+
+        save_fn = getattr(self.bot, "save_config", None)
+        if callable(save_fn):
+            save_fn()
+        else:
+            with open(_CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, indent=4, ensure_ascii=False)
+
+    def _display_cycle_number(self, cycle: Dict[str, Any], guild_id: Optional[Any] = None) -> int:
+        gid = guild_id if guild_id is not None else cycle.get("guild_id")
+        start_num = self._get_start_number(gid)
+        ordinal = int(cycle.get("cycle_ordinal") or cycle.get("id") or 1)
+        return start_num + max(1, ordinal) - 1
 
     async def cog_load(self):
         await self.db.initialize()
@@ -554,7 +593,8 @@ class VnOfMonthCog(commands.Cog):
         q = (current or "").strip().lower()
         choices: List[app_commands.Choice[int]] = []
         for c in cycles:
-            label = f"#{c['id']} — {c['title']} ({c['vndb_id']})"[:100]
+            display_num = self._display_cycle_number(c, interaction.guild_id)
+            label = f"#{display_num} — {c['title']} ({c['vndb_id']})"[:100]
             if not q or q in label.lower():
                 choices.append(app_commands.Choice(name=label, value=int(c["id"])))
         return choices[:25]
@@ -597,7 +637,7 @@ class VnOfMonthCog(commands.Cog):
         jiten_char_count: Optional[int] = None,
     ) -> None:
         """Update *embed* title and add the Group Read progress field for *cycle*."""
-        embed.title = f"📖 Group Read Logged — {cycle['title']}"[:256]
+        embed.title = "Group Read Logged!"
 
         cycle_id = int(cycle["id"])
         if jiten_char_count:
@@ -648,8 +688,9 @@ class VnOfMonthCog(commands.Cog):
                 badge += f" (Rated {float(r_val):g}/10)"
             gr_lines.append(badge)
 
+        display_num = self._display_cycle_number(cycle)
         embed.add_field(
-            name=f"📖 Group Read #{cycle['id']}",
+            name=f"📖 Group Read #{display_num}",
             value="\n".join(gr_lines)[:1024],
             inline=False,
         )
@@ -770,7 +811,7 @@ class VnOfMonthCog(commands.Cog):
                 url=jiten_deck_url(jiten_info.deck_id),
             ))
 
-        embed.set_footer(text=f"Cycle #{cycle['id']} · Log with /log_vn")
+        embed.set_footer(text=f"Cycle #{self._display_cycle_number(cycle, guild.id)} · Log with /log_vn")
         await interaction.followup.send(embed=embed, view=view)
 
     # ------------------------------------------------------------------
@@ -787,12 +828,14 @@ class VnOfMonthCog(commands.Cog):
         duration_days="(start) Override estimated duration in days (7-365)",
         cycle_id="(end/cancel) Specific group read cycle ID (defaults to latest active)",
         create_event="(start) Create a Discord Scheduled Event for the reading window (default: true)",
+        start_number="(set_start_number) Starting number for group read cycles (default: 14)",
     )
     @app_commands.choices(action=[
         app_commands.Choice(name="start", value="start"),
         app_commands.Choice(name="end", value="end"),
         app_commands.Choice(name="cancel", value="cancel"),
         app_commands.Choice(name="status", value="status"),
+        app_commands.Choice(name="set_start_number", value="set_start_number"),
     ])
     @app_commands.autocomplete(cycle_id=_group_read_cycle_autocomplete)
     @app_commands.default_permissions(manage_guild=True)
@@ -806,8 +849,25 @@ class VnOfMonthCog(commands.Cog):
         duration_days: Optional[app_commands.Range[int, 7, 365]] = None,
         cycle_id: Optional[int] = None,
         create_event: Optional[bool] = True,
+        start_number: Optional[app_commands.Range[int, 1, 10000]] = None,
     ):
         guild = interaction.guild
+        if action == "set_start_number":
+            if start_number is None:
+                current = self._get_start_number(guild.id)
+                await interaction.response.send_message(
+                    f"Current group read starting number is **#{current}**. "
+                    "Pass `start_number` to change it.",
+                    ephemeral=True,
+                )
+                return
+            self._set_start_number(guild.id, int(start_number))
+            await interaction.response.send_message(
+                f"✅ Group read starting number set to **#{int(start_number)}**.",
+                ephemeral=True,
+            )
+            return
+
         if action == "status":
             await interaction.response.defer(ephemeral=True)
             recent = await self.db.get_recent_group_reads(str(guild.id), limit=10)
@@ -818,8 +878,9 @@ class VnOfMonthCog(commands.Cog):
             for c in recent:
                 prog = await self.db.get_group_read_progress(int(c["id"]))
                 ev = f" • event `{c['discord_event_id']}`" if c.get("discord_event_id") else ""
+                display_num = self._display_cycle_number(c, guild.id)
                 lines.append(
-                    f"**#{c['id']}** [{c['status']}] **{c['title']}** (`{c['vndb_id']}`) — "
+                    f"**#{display_num}** [{c['status']}] **{c['title']}** (`{c['vndb_id']}`) — "
                     f"{c['duration_days']}d • {prog['participant_count']} readers • "
                     f"{len(prog['completions'])} completed{ev}"
                 )
@@ -828,6 +889,7 @@ class VnOfMonthCog(commands.Cog):
                 description="\n".join(lines)[:4096],
                 color=discord.Color.blue(),
             )
+            embed.set_footer(text=f"Starting number: #{self._get_start_number(guild.id)}")
             await interaction.followup.send(embed=embed, ephemeral=True)
             return
 
@@ -855,7 +917,7 @@ class VnOfMonthCog(commands.Cog):
             event_err = await self._close_discord_event(
                 guild, target.get("discord_event_id"), cancel=(action == "cancel")
             )
-            msg = f"✅ Group read **#{target['id']} — {target['title']}** marked as **{new_status}**."
+            msg = f"✅ Group read **#{self._display_cycle_number(target, guild.id)} — {target['title']}** marked as **{new_status}**."
             if event_err:
                 msg += f"\n⚠️ {event_err}"
             await interaction.followup.send(msg, ephemeral=True)
@@ -983,7 +1045,13 @@ class VnOfMonthCog(commands.Cog):
                 inline=False,
             )
 
-        embed.set_footer(text=f"Cycle #{cycle_row_id} · {resolved}")
+        created_cycle = await self.db.get_group_read_cycle_by_id(cycle_row_id)
+        display_num = (
+            self._display_cycle_number(created_cycle, guild.id)
+            if created_cycle
+            else self._get_start_number(guild.id)
+        )
+        embed.set_footer(text=f"Cycle #{display_num} · {resolved}")
         await interaction.followup.send(embed=embed)
 
 

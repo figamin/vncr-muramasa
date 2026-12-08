@@ -4057,7 +4057,11 @@ class Database:
                 db.row_factory = aiosqlite.Row
                 async with db.execute(
                     """
-                    SELECT * FROM group_read_cycles
+                    SELECT *,
+                           (SELECT COUNT(*) FROM group_read_cycles c2
+                            WHERE c2.guild_id = group_read_cycles.guild_id
+                              AND c2.id <= group_read_cycles.id) AS cycle_ordinal
+                    FROM group_read_cycles
                     WHERE guild_id = ? AND status = 'active'
                     ORDER BY start_date DESC, id DESC
                     """,
@@ -4076,7 +4080,11 @@ class Database:
                 db.row_factory = aiosqlite.Row
                 async with db.execute(
                     """
-                    SELECT * FROM group_read_cycles
+                    SELECT *,
+                           (SELECT COUNT(*) FROM group_read_cycles c2
+                            WHERE c2.guild_id = group_read_cycles.guild_id
+                              AND c2.id <= group_read_cycles.id) AS cycle_ordinal
+                    FROM group_read_cycles
                     WHERE guild_id = ?
                     ORDER BY id DESC
                     LIMIT ?
@@ -4095,7 +4103,14 @@ class Database:
                 await self._ensure_group_read_tables(db)
                 db.row_factory = aiosqlite.Row
                 async with db.execute(
-                    "SELECT * FROM group_read_cycles WHERE id = ?",
+                    """
+                    SELECT *,
+                           (SELECT COUNT(*) FROM group_read_cycles c2
+                            WHERE c2.guild_id = group_read_cycles.guild_id
+                              AND c2.id <= group_read_cycles.id) AS cycle_ordinal
+                    FROM group_read_cycles
+                    WHERE id = ?
+                    """,
                     (int(cycle_id),),
                 ) as cursor:
                     row = await cursor.fetchone()
@@ -4214,7 +4229,14 @@ class Database:
                 await self._ensure_group_read_tables(db)
                 db.row_factory = aiosqlite.Row
                 async with db.execute(
-                    "SELECT * FROM group_read_cycles WHERE id = ?",
+                    """
+                    SELECT *,
+                           (SELECT COUNT(*) FROM group_read_cycles c2
+                            WHERE c2.guild_id = group_read_cycles.guild_id
+                              AND c2.id <= group_read_cycles.id) AS cycle_ordinal
+                    FROM group_read_cycles
+                    WHERE id = ?
+                    """,
                     (int(cycle_id),),
                 ) as cursor:
                     cycle = await cursor.fetchone()
