@@ -23,9 +23,10 @@ from cogs.immersion import ANIME_CLASS_ROLE_DEFINITIONS  # noqa: E402
 # Roles and channels shown in /help, read from the features themselves so they stay in step
 from .consequences import PENALTY_ROLE_ID, REWARD_ROLE_ID, TOP_ROLE_IDS, PENALTY_THRESHOLD_HOURS, REWARD_THRESHOLD_HOURS  # noqa: E402
 from .immersion import LOG_BAN_ROLE_ID  # noqa: E402
-from .economy import INTERMEDIATE_ROLE_IDS, MONTHLY_ROLES, OLD_LOG_DAYS, STREAK_BOOSTS, STREAK_ROLE_IDS, EconomyCog, cents, show_yen  # noqa: E402
+from .economy import INTERMEDIATE_ROLE_IDS, MONTHLY_ROLES, OLD_LOG_DAYS, OTHER_MEDIA_RANK_PERCENT, STREAK_BOOSTS, STREAK_ROLE_IDS, EconomyCog, cents, show_yen  # noqa: E402
 from .duels import CHALLENGES_PER_DAY  # noqa: E402
-from .shop import BAIL_YEN, CAGE_CHANNEL_ID, MUTES_PER_DAY, MUTE_SECONDS_PER_YEN  # noqa: E402
+from .perks import CURE_YEN  # noqa: E402
+from .shop import BAIL_YEN, CAGE_CHANNEL_ID, EMOJI_YEN, JAPANESE_ONLY_HOURS, JAPANESE_ONLY_YEN, MUTES_PER_DAY, MUTE_SECONDS_PER_YEN, RENAME_YEN  # noqa: E402
 from .list_sync import LOG_CHANNEL_ID as MAL_LOG_CHANNEL_ID, DAILY_CAP_HOURS, EXTENDED_CAP_HOURS, EXTENDED_CAP_ROLE_ID  # noqa: E402
 
 
@@ -320,7 +321,7 @@ class CommandsCog(commands.Cog):
                             "• `/log_vn`: Log visual novel reading with optional character counts\n"
                             "• `/log_manga`: Log manga reading with optional page counts\n"
                             "• `/log_book`: Log book reading with optional page counts\n"
-                            "• `/log_game`: Log game playing time"
+                            "• `/log_game`: Log games you play in Japanese, like JRPGs"
                         ),
                         inline=False
                     )
@@ -344,13 +345,15 @@ class CommandsCog(commands.Cog):
                     embed.add_field(
                         name="💴 金, Ranks & Streaks",
                         value=(
-                            "• Every hour of anime you log earns 1¥ (金). New ranks, the 💮 role, the monthly top 3, "
-                            "monthly roles and streak roles pay a bonus\n"
+                            "• Every hour of anime you log earns 1¥ (金), other media half of that. New ranks, the 💮 role, "
+                            "the monthly top 3, monthly roles and streak roles pay a bonus\n"
+                            "• Every medium counts for streaks. For ranks, other media count at "
+                            f"{OTHER_MEDIA_RANK_PERCENT}% ({100 // OTHER_MEDIA_RANK_PERCENT} hours = 1 hour of anime). Monthly roles, 💮 and the top 3 only count anime\n"
                             f"• Monthly roles pay out on the 1st, then start over: {monthly}\n"
-                            "• Streaks: log anime on at least half the days of each stretch (days 1-7, 8-14, 15-21, "
+                            "• Streaks: log on at least half the days of each stretch (days 1-7, 8-14, 15-21, "
                             "22-30, then every 30 days). You can still log a day the day after\n"
                             f"• Streaks boost the 金 you earn per hour: {boosts}\n"
-                            f"• Any past date can be logged, but anime from over {OLD_LOG_DAYS} days ago doesn't count "
+                            f"• Any past date can be logged, but logs from over {OLD_LOG_DAYS} days ago don't count "
                             "for ranks, 金 or streaks\n"
                             "• `/profile` shows your 金 and streak, and has a button for streak notifications"
                         ),
@@ -359,13 +362,24 @@ class CommandsCog(commands.Cog):
                     embed.add_field(
                         name="🏮 Spending 金",
                         value=(
-                            "• `/shop`: Colors for your name, channel access and streak protection\n"
+                            "• `/shop`: Colors for your name and profile, channel access and streak protection\n"
                             "• `/pay`: Give 金 to another member\n"
                             f"• `/challenge`: Duel one or more members in a Kotoba quiz, the winner takes the others' bets (up to {CHALLENGES_PER_DAY} times a day)\n"
+                            "• `/stocks`: Buy and sell shares of airing anime. Prices follow each anime's views on AniList\n"
+                            f"• `/emoji`: Add an emoji of your choice to the server for {EMOJI_YEN}¥\n"
+                            "• `/yen_leaderboard`: See who has the most 金\n"
+                            "• `/profile` has buttons for your wardrobe (your colors) and your stocks"
+                        ),
+                        inline=False
+                    )
+                    embed.add_field(
+                        name="😈 Using 金 on Others",
+                        value=(
                             f"• `/bail`: Free someone (or yourself) from <#{CAGE_CHANNEL_ID}> for {BAIL_YEN}¥\n"
                             f"• `/mute`: Time someone out, 1¥ for every {MUTE_SECONDS_PER_YEN} seconds, up to {MUTES_PER_DAY} times a day\n"
-                            "• `/yen_leaderboard`: See who has the most 金\n"
-                            "• `/profile` has a Wardrobe button to change or take off your colors"
+                            f"• `/rename`: Give someone a new nickname, or their old one back, for {RENAME_YEN}¥\n"
+                            f"• `/japanese_only`: For {JAPANESE_ONLY_HOURS} hours, someone can only write in Japanese, {JAPANESE_ONLY_YEN}¥\n"
+                            f"• `/cure`: End that early for someone (or yourself), {CURE_YEN}¥"
                         ),
                         inline=False
                     )
@@ -377,7 +391,7 @@ class CommandsCog(commands.Cog):
                             "• `/log_library`: View library of all logged titles with aggregate stats\n"
                             "• `/log_stats`: Interactive statistics dashboard with filters and visualizations\n"
                             "• `/log_heatmap`: View your activity heatmap calendar\n"
-                            "• `/profile`: Your rank, 金, streak and hours\n"
+                            "• `/profile`: Your rank, 金, streak and hours, with links to your AniList and MyAnimeList\n"
                             "• `/log_leaderboard`: View user leaderboard for different timeframes and media types\n"
                             "• `/log_server_leaderboard`: View server comparison leaderboard\n"
                             "• `/log_overview`: View server-wide and global immersion statistics"
@@ -547,7 +561,7 @@ class CommandsCog(commands.Cog):
                 f"• Monthly leaderboard (top 3 anime time): {top_lines}\n"
                 f"• {REWARD_THRESHOLD_HOURS}h+ logged in a month (reward): {role_text(REWARD_ROLE_ID)}\n"
                 f"• Under {PENALTY_THRESHOLD_HOURS}h logged in a month (punishment): {role_text(PENALTY_ROLE_ID)}\n"
-                f"• Logging ban (can't use /log_anime, MAL/AniList updates not counted): {role_text(LOG_BAN_ROLE_ID)}\n"
+                f"• Logging ban (can't use /log_* commands, MAL/AniList updates not counted): {role_text(LOG_BAN_ROLE_ID)}\n"
                 f"• {EXTENDED_CAP_HOURS}h a day from MAL/AniList instead of {DAILY_CAP_HOURS}h: {role_text(EXTENDED_CAP_ROLE_ID)}\n"
                 f"• Ranks in between, monthly and streak roles: {role_status}"
                 f"{status}"

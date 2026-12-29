@@ -3,18 +3,20 @@ LJTA (Learn Japanese Through Anime) - Immersion Override
 Customizes role progression to use anime time instead of VN time.
 
 This override maintains cross-server data tracking while applying
-anime-specific roles based on total anime watching time.
+anime-specific roles based on total anime watching time, plus 10% of
+the time in other media (economy.py).
 
 OVERRIDES PROVIDED:
 ✅ _sync_reward_roles() - Uses anime time for role assignments (core override)
 ✅ _sync_roles_and_notify() - Also tells the consequences cog after each log/undo
 ✅ log_undo + Undo Log button - Admins can undo other members' logs
-✅ log_anime - Blocked for members with the logging-ban role (LOG_BAN_ROLE_ID);
-   episodes also takes "complete"
+✅ log_anime - episodes also takes "complete"
+✅ All /log_* commands - Blocked for members with the logging-ban role (LOG_BAN_ROLE_ID)
 ✅ Ranks in between, 金 on each log, monthly/streak roles after each change (economy.py)
 ✅ _anime_total_episodes() - Caps each member's logs of an anime at MyAnimeList's episode count (AniList fallback)
 ✅ manage_anime_time - Admins give or remove a member's anime watch time
 ✅ profile - Shows anime-focused immersion profile
+✅ _chart_goal(), _draw_chart_goal() - The next role in the /log_stats line chart
 ✅ Helper methods for anime class progress display
 
 INHERITED FROM PARENT (no override needed):
@@ -37,6 +39,7 @@ from typing import Dict, Any, Optional, Union, List, Tuple
 import copy
 import logging
 import asyncio
+from urllib.parse import quote
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +51,6 @@ from cogs.immersion import (
     ANIME_CLASS_ROLE_DEFINITIONS,
     UndoLogButton,
     _format_duration_value,
-    _format_hours_display,
 )
 from utils.database import Database
 from utils.immersion_repository import ActivityRepository, GoalRepository, UserRepository
@@ -58,15 +60,37 @@ from utils.immersion_models import Activity, ActivityType, MediaType
 from .economy import (
     ALL_RANK_BONUSES, INTERMEDIATE_ROLE_IDS, StreakNotifyButton, cents, show_yen,
 )
-from .shop import WardrobeButton
+from .shop import COLORS, WardrobeButton
+from .stocks import StocksButton
 
-# Any past date can be logged; anime from over 2 weeks ago doesn't count for ranks (economy.py)
-DATE_HELP = "Date of activity, e.g. 'yesterday', '-2', '2026-05-30'. Defaults to today. Any past date works."
-ANIME_DATE_HELP = "e.g. 'yesterday', '-2', '2026-05-30'. Defaults to today. Over 2 weeks ago won't count for your rank."
+# Any past date can be logged; logs from over 2 weeks ago don't count for ranks (economy.py)
+DATE_HELP = "e.g. 'yesterday', '-2', '2026-05-30'. Defaults to today. Over 2 weeks ago won't count for your rank."
+LOG_GAME_HELP = "Log a game you played in Japanese, like a JRPG"
 
-# Members with this role can't use /log_anime (the only command that logs anime)
+# Members with this role can't log anything
 LOG_BAN_ROLE_ID = 1570445186394226709
+LOG_COMMANDS = {"log_anime", "log_manual", "log_video", "log_vn", "log_manga", "log_book", "log_game"}
 LOG_BAN_MESSAGE = "Uh oh! It seems like you've been naughty and aren't allowed to use the log command."
+
+
+def _hours_text(seconds: int) -> str:
+    """63.5h, 100h, 1,250h (rounded down, so a rank never looks reached too early)"""
+    return f"{seconds // 360 / 10:,.1f}".removesuffix(".0") + "h"
+
+
+def _share_text(part: int, total: int) -> str:
+    """89% of immersion"""
+    percent = part / total * 100
+    if 0 < percent < 1:
+        return "under 1% of immersion"
+    return f"{99 if 99 < percent < 100 else round(percent)}% of immersion"
+
+
+def _about_days(days: float) -> str:
+    """about 25 days, about 4 months"""
+    size, unit = next(((size, unit) for size, unit in ((365, "year"), (30.4, "month")) if days >= 2 * size), (1, "day"))
+    number = max(1, round(days / size))
+    return f"about {number:,} {unit}{'' if number == 1 else 's'}"
 
 
 class ImmersionCog(ParentImmersionCog):
@@ -109,9 +133,11 @@ class ImmersionCog(ParentImmersionCog):
             params = getattr(command, "_params", None)
             if command.name.startswith("log_") and params and "date" in params:
                 date_param = copy.copy(params["date"])
-                date_param.description = app_commands.locale_str(
-                    ANIME_DATE_HELP if command.name == "log_anime" else DATE_HELP)
+                date_param.description = app_commands.locale_str(DATE_HELP)
                 params["date"] = date_param
+            if command.name == "log_game":
+                command.description = LOG_GAME_HELP
+                command._locale_description = app_commands.locale_str(LOG_GAME_HELP)
 
         logger.info("LJTA Immersion Cog initialized - using anime time for role progression")
     
@@ -164,9 +190,12 @@ class ImmersionCog(ParentImmersionCog):
         except Exception as e:
             logger.exception(f"Updating 金/streak roles failed for {member}: {e}")
 
-    # ---------------- what the shared log builder asks (see _log_anime_core) ----------------
+    # ---------------- what the shared /log_* commands ask ----------------
 
-    async def _prepare_anime_activity(self, activity: Activity) -> None:
+    SHOW_VN_CLASS_PROGRESS = False   # the ranks here are the anime ones
+    ANIME_RANK_TOTAL_LABEL = "Total Rank Time"   # also has 10% of other media
+
+    async def _prepare_activity(self, activity: Activity) -> None:
         economy = self.bot.get_cog("EconomyCog")
         if economy is not None:
             try:
@@ -184,7 +213,31 @@ class ImmersionCog(ParentImmersionCog):
         guild = self.bot.get_guild(int(guild_id)) if guild_id else None
         return self._get_class_role_definitions_for_guild(guild) if guild else super()._anime_rank_ladder(guild_id)
 
-    async def _anime_log_extra_fields(self, activity: Activity) -> List[Tuple[str, str]]:
+    async def _chart_goal(self, user_id: str, guild: Optional[discord.Guild]) -> Optional[Tuple[Dict[str, Any], int]]:
+        """The member's next rank and the seconds left to reach it (None at the highest rank)."""
+        seconds = await self._anime_rank_seconds(user_id)
+        ladder = self._anime_rank_ladder(str(guild.id) if guild else None)
+        next_rank = self._determine_class_progress(seconds / 3600, ladder).get("next")
+        return (next_rank, max(1, int(next_rank["min_hours"] * 3600) - seconds)) if next_rank else None
+
+    def _draw_chart_goal(self, ax, goal, ends: Dict[str, float], last_x: int) -> None:
+        """In the line chart: how far the anime line still has to climb to the next rank."""
+        if "anime" not in ends:
+            return
+        rank, seconds = goal
+        gold, now, highest = "#F0C24B", ends["anime"], max(ends.values())
+        top = now + seconds / 3600
+        if top <= 4 * highest:
+            ax.axhline(top, color=gold, linestyle="--", linewidth=1.6)
+        else:   # too far away to fit without squashing the lines: only point upwards
+            top = 1.6 * highest
+        ax.annotate("", xy=(last_x, top), xytext=(last_x, now),
+                    arrowprops=dict(arrowstyle="->", color=gold, linewidth=1.6, shrinkA=0, shrinkB=0))
+        ax.annotate(f"Next role: {rank['name']}, {_format_duration_value(seconds)} to go", xy=(last_x, top), xytext=(0, 6),
+                    textcoords="offset points", ha="right", color=gold, fontsize=11, weight="bold")
+        ax.set_ylim(0, max(top, highest) * 1.15)
+
+    async def _log_extra_fields(self, activity: Activity) -> List[Tuple[str, str]]:
         """The 金 section of the log message (only in the server that has 金)."""
         economy = self.bot.get_cog("EconomyCog")
         guild = self.bot.get_guild(int(activity.guild_id)) if activity.guild_id else None
@@ -214,6 +267,13 @@ class ImmersionCog(ParentImmersionCog):
     def _is_banned_from_logging(member: Union[discord.Member, discord.User]) -> bool:
         return any(role.id == LOG_BAN_ROLE_ID for role in getattr(member, "roles", []))
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Runs before every command of this cog."""
+        if getattr(interaction.command, "name", None) in LOG_COMMANDS and self._is_banned_from_logging(interaction.user):
+            await interaction.response.send_message(LOG_BAN_MESSAGE, ephemeral=True)
+            return False
+        return True
+
     # Same name, options and autocomplete as the parent's /log_anime (keep them in step).
     # It adds the ban check, and `episodes` also takes "complete" (log the episodes not
     # logged yet); the episode cap itself is in the parent's _log_anime_core.
@@ -222,7 +282,7 @@ class ImmersionCog(ParentImmersionCog):
         name="Name of the anime",
         episodes="Number of episodes watched, or 'complete' to log the episodes you haven't logged yet",
         episode_duration="Duration per episode in minutes (default: 24)",
-        date=ANIME_DATE_HELP,
+        date=DATE_HELP,
         comment="Optional comment or note about this log entry"
     )
     @app_commands.autocomplete(date=ParentImmersionCog._date_autocomplete)
@@ -620,11 +680,11 @@ class ImmersionCog(ParentImmersionCog):
         if not members:
             logger.debug("Anime class role sync found no eligible members in %s", guild.name)
 
-        # 🎌 LJTA MODIFICATION: Use anime time instead of VN time
+        # 🎌 LJTA MODIFICATION: Use anime time (and 10% of other media) instead of VN time
         # Note: Cross-server tracking is maintained - anime time is aggregated across ALL servers
         economy = self.bot.get_cog("EconomyCog")
         if economy is not None:   # without logs that don't count (dated over 2 weeks ago)
-            all_time_durations = await economy.seconds_by_user()
+            all_time_durations = await economy.rank_seconds_by_user()
         else:
             all_time_durations = await self._get_anime_durations_by_user()
         
@@ -742,68 +802,51 @@ class ImmersionCog(ParentImmersionCog):
             "next": next_definition,
         }
 
-    def _build_class_progress_value(
-        self,
-        total_hours: float,
-        current_definition: Optional[Dict[str, Any]],
-        next_definition: Optional[Dict[str, Any]],
-        media_label: str,
-        class_type: str = "anime"
-    ) -> Optional[str]:
-        """Create a readable class progress block for embeds."""
-        if not current_definition:
+    @staticmethod
+    def _road_to_next_rank(
+        seconds: int, current: Optional[Dict[str, Any]], next_rank: Optional[Dict[str, Any]], pace: float = 0,
+    ) -> str:
+        """The progress bar in /profile, from the current rank to the next. pace = seconds towards it a day."""
+        if next_rank is None:
+            return f"{'▰' * 20} **100%**\n-# {_hours_text(seconds)} · the highest rank there is"
+        start = int((current or {}).get("min_hours", 0) * 3600)
+        goal = int(next_rank["min_hours"] * 3600)
+        ratio = min(max((seconds - start) / (goal - start), 0), 1)
+        filled = min(round(ratio * 20), 19)   # only a reached rank fills it up
+        left = max(1, goal - seconds)
+        return (f"{'▰' * filled}{'▱' * (20 - filled)} **{min(int(ratio * 100), 99)}%**\n"
+                f"-# {_hours_text(seconds)} / {_hours_text(goal)} · {_format_duration_value(left)} to go"
+                + (f" · {_about_days(left / pace)} at this month's pace" if pace else ""))
+
+    async def _list_pages(self, user_id: str) -> List[Tuple[str, str]]:
+        """The member's linked AniList and MyAnimeList pages: (site, URL)."""
+        anilist, mal = self.bot.get_cog("AniListCog"), self.bot.get_cog("MalCog")
+        pages = []
+        link = await anilist.get_link(user_id) if anilist else None
+        if link:   # by number, so it still works after they rename their account
+            pages.append(("AniList", f"https://anilist.co/user/{link['anilist_user_id']}"))
+        link = await mal.get_link(user_id) if mal else None
+        if link and link["mal_name"]:
+            pages.append(("MyAnimeList", f"https://myanimelist.net/profile/{quote(link['mal_name'], safe='')}"))
+        return pages
+
+    async def _primary_server_name(self, user_id: str) -> Optional[str]:
+        """The server where the member logs most (or the one they've set)."""
+        primary = await self.activity_repo.get_user_primary_guild(user_id) or {}
+        guild_id = primary.get("guild_id")
+        if not guild_id:
             return None
-
-        current_name = current_definition.get("name", "Unranked")
-        current_min = float(current_definition.get("min_hours", 0.0) or 0.0)
-
-        if next_definition:
-            next_min = float(next_definition.get("min_hours", 0.0) or 0.0)
-            
-            # Calculate progress within current tier
-            progress_in_tier = total_hours - current_min
-            tier_width = next_min - current_min
-            progress_ratio = min(max(progress_in_tier / tier_width, 0.0), 1.0) if tier_width > 0 else 1.0
-            
-            # Shorter progress bar for mobile
-            progress_bar = self._create_detailed_progress_bar(progress_ratio, width=12)
-            
-            # Special message for base tier with no logs
-            if total_hours == 0 and current_name == "人間":
-                return (
-                    f"**Rank:** {current_name}\n"
-                    f"{progress_bar}\n"
-                    f"**Get started:** Log your first session to advance!"
-                )
-            else:
-                # Show progress within current tier explicitly
-                hours_to_next = max(next_min - total_hours, 0.0)
-                return (
-                    f"**Rank:** {current_name} ({current_min:.0f}h)\n"
-                    f"{progress_bar}\n"
-                    f"**Next rank at {next_min:,.0f}h:** {_format_hours_display(hours_to_next)} to go"
-                )
-
-        # Max tier reached
-        progress_bar = "████████████"
-        return (
-            f"**Rank:** {current_name} ({current_min:.0f}h)\n"
-            f"**Status:** ✨ MAX TIER\n"
-            f"{progress_bar}\n"
-            f"**{media_label} Time:** {_format_hours_display(total_hours)}"
-        )
+        try:
+            cached = await self.db.get_guild_info(int(guild_id)) or {}
+            guild = self.bot.get_guild(int(guild_id))
+        except (TypeError, ValueError):
+            return None
+        return cached.get("guild_name") or primary.get("guild_name") or (guild.name if guild else None)
 
     @app_commands.command(name="profile", description="View an immersion profile for yourself or another member")
     @app_commands.describe(user="Member to inspect (defaults to yourself)")
     async def profile(self, interaction: discord.Interaction, user: Optional[discord.Member] = None):
-        """
-        Override profile command to show anime-focused stats for LJTA.
-        Shows anime time for class progression instead of VN time.
-        Removes VN completion stats.
-        """
-        from utils.immersion_models import MediaType
-        from cogs.immersion import _ensure_utc, _format_timespan
-        
+        """Rank, progress to the next one, immersion time, streak, 金 and links to their anime lists."""
         guild = interaction.guild
         if not guild:
             if interaction.response.is_done():
@@ -830,190 +873,82 @@ class ImmersionCog(ParentImmersionCog):
         await interaction.response.defer()
 
         user_id = str(target_member.id)
-        summary_task = asyncio.create_task(self.activity_repo.get_user_activity_summary(user_id))
-        # 🎌 LJTA: Get anime time instead of VN time
-        anime_duration_task = asyncio.create_task(
-            self.activity_repo.sum_activity_duration(user_id, media_type=MediaType.ANIME.value)
+        summary, is_blacklisted, server_name, rank_seconds, list_pages = await asyncio.gather(
+            self.activity_repo.get_user_activity_summary(user_id),
+            self.db.is_user_blacklisted(user_id),
+            self._primary_server_name(user_id),
+            self._anime_rank_seconds(user_id),   # without logs added over 2 weeks late
+            self._list_pages(user_id),
         )
-        blacklist_task = asyncio.create_task(self.db.is_user_blacklisted(user_id))
-        primary_guild_task = asyncio.create_task(self.activity_repo.get_user_primary_guild(user_id))
-
-        summary, anime_seconds, is_blacklisted, primary_guild = await asyncio.gather(
-            summary_task,
-            anime_duration_task,
-            blacklist_task,
-            primary_guild_task
-        )
-
-        now = datetime.now(timezone.utc)
-        join_date = _ensure_utc(target_member.joined_at)
-        time_in_server_text = _format_timespan(now - join_date) if join_date else None
-
-        # LJTA has no quiz levels - use role inference or default to 0
-        quiz_level = self._infer_quiz_level_from_roles(target_member)
-
-        class_definitions = self._get_class_role_definitions_for_guild(guild)
-        anime_hours = (anime_seconds or 0) / 3600
-        rank_hours = await self._anime_rank_seconds(user_id) / 3600   # without logs added over 2 weeks late
-        if not class_definitions:
-            class_definitions = list(self._default_class_role_definitions)
+        anime = next((row for row in summary.get("media_breakdown", []) if row["media_type"] == MediaType.ANIME.value), {})
+        anime_seconds, reading_seconds = anime.get("duration") or 0, summary.get("reading_duration") or 0
+        logs, total_seconds = summary.get("total_logs") or 0, summary.get("total_duration") or 0
 
         economy = self.bot.get_cog("EconomyCog")
         if economy is not None and not economy.runs_in(guild):
             economy = None
-        if economy is not None:
-            facts, streak = await economy.read(user_id, str(guild.id))
-            yen_balance = await economy.balance(user_id, facts)
 
-        class_progress = self._determine_class_progress(rank_hours, class_definitions)
-        current_definition = class_progress.get("current")
-        next_definition = class_progress.get("next")
-        current_class = current_definition.get("name", "Unranked") if current_definition else "Unranked"
+        ladder = self._get_class_role_definitions_for_guild(guild) or list(self._default_class_role_definitions)
+        progress = self._determine_class_progress(rank_seconds / 3600, ladder)
+        current_rank = progress.get("current")
 
-        summary = summary or {}
-        total_logs = summary.get("total_logs", 0) or 0
-        total_hours = (summary.get("total_duration", 0) or 0) / 3600
-        reading_hours = (summary.get("reading_duration", 0) or 0) / 3600
-        listening_hours = (summary.get("listening_duration", 0) or 0) / 3600
-        avg_minutes = (summary.get("avg_duration", 0) or 0) / 60
-
-        # Create mobile-friendly profile
-        embed_color = 0x7289DA  # Discord blurple
-        if is_blacklisted:
-            embed_color = discord.Color.dark_red().value
-
+        about = " · ".join(part for part in (current_rank["name"] if current_rank else "Unranked", server_name or guild.name) if part)
         embed = discord.Embed(
-            title=f"📊 {target_member.display_name}",
-            color=embed_color,
-            timestamp=now
+            title=target_member.display_name,
+            description=about + ("\n🚫 Blacklisted" if is_blacklisted else ""),
+            color=discord.Color.dark_red() if is_blacklisted else 0xE8B83E,
+            timestamp=datetime.now(timezone.utc)
         )
+        embed.set_thumbnail(url=target_member.display_avatar.url if target_member.display_avatar else None)
+        embed.set_footer(text=guild.me.display_name)
 
-        # User avatar
-        avatar_url = target_member.display_avatar.url if target_member.display_avatar else None
-        embed.set_thumbnail(url=avatar_url)
-
-        # Build compact description with key info (no level for anime bot)
-        desc_lines = [
-            f"**{current_class}**",
-            f"{target_member.mention}",
-        ]
-
-        if is_blacklisted:
-            desc_lines.append("🚫 **Blacklisted**")
-        
-        if time_in_server_text:
-            desc_lines.append(f"*Member for {time_in_server_text}*")
-        
-        embed.description = "\n".join(desc_lines)
-
-        # Primary guild information
-        if primary_guild:
-            guild_id_value = primary_guild.get("guild_id")
-            guild_source = primary_guild.get("source", "detected")
-            guild_name = primary_guild.get("guild_name")
-            guild_icon_url = None
-
-            if guild_id_value:
-                # First try to get guild info from database cache
-                try:
-                    cached_guild = await self.db.get_guild_info(int(guild_id_value))
-                    if cached_guild:
-                        guild_name = cached_guild.get("guild_name") or guild_name
-                        guild_icon_url = cached_guild.get("guild_icon_url")
-                except Exception:
-                    pass
-                
-                # If not in cache, try direct bot access
-                if not guild_name:
-                    try:
-                        guild_obj = self.bot.get_guild(int(guild_id_value))
-                        if guild_obj:
-                            guild_name = guild_obj.name
-                            guild_icon_url = guild_obj.icon.url if guild_obj.icon else None
-                            try:
-                                await self.db.sync_guild_info(str(guild_obj.id), guild_name, guild_icon_url)
-                            except Exception:
-                                pass
-                    except (TypeError, ValueError):
-                        pass
-                
-                # Final fallback
-                if not guild_name:
-                    guild_name = f"Server #{str(guild_id_value)[-4:]}" if guild_id_value else "Unknown Server"
-
-            if not guild_id_value:
-                guild_display = "Unknown Server"
-            else:
-                guild_display = guild_name or f"Server {guild_id_value}"
-
-            detail_lines = [guild_display]
-
-            if guild_id_value:
-                detail_lines.append(f"`{guild_id_value}`")
-
-            if guild_source == "override":
-                detail_lines.append("*Set manually*")
-            else:
-                total_duration = primary_guild.get("total_duration") or 0
-                if total_duration:
-                    detected_hours = total_duration / 3600
-                    detail_lines.append(f"*Auto-detected ({detected_hours:.1f}h logged)*")
-                else:
-                    detail_lines.append("*Auto-detected*")
-
-            embed.add_field(name="Primary Server", value="\n".join(detail_lines), inline=False)
-        else:
-            embed.add_field(name="Primary Server", value="Not determined yet", inline=False)
-
-        # Immersion Stats (consolidated) - anime-focused
-        reading_pct = (reading_hours/total_hours*100) if total_hours > 0 else 0
-        listening_pct = (listening_hours/total_hours*100) if total_hours > 0 else 0
-        
-        month_line = f"📅 **Anime This Month:** {facts.month_seconds / 3600:.1f}h\n" if economy is not None else ""
-        stats_value = (
-            f"📺 **Anime Time:** {anime_hours:.1f}h\n"
-            f"{month_line}"
-            f"📚 **Reading:** {reading_hours:.1f}h ({reading_pct:.0f}%)\n"
-            f"🎧 **Listening:** {listening_hours:.1f}h ({listening_pct:.0f}%)\n"
-            f"⏱️ **Total:** {total_hours:.1f}h • {total_logs:,} logs\n"
-            f"📈 **Avg:** {avg_minutes:.1f}m per log"
-        )
-        
-        embed.add_field(name="📊 Immersion Stats", value=stats_value, inline=False)
-
+        # Each field: name, value and the small line under it ("" = none)
+        anime_share = reading_share = ""
+        each = "No logs yet"
+        if total_seconds > 0:
+            anime_share, reading_share = _share_text(anime_seconds, total_seconds), _share_text(reading_seconds, total_seconds)
+        if logs:
+            each = "1 log" if logs == 1 else f"{logs:,} logs · {max(1, round(total_seconds / logs / 60)):,} min each"
+        stats = [("📺 Anime", _hours_text(anime_seconds), anime_share),
+                 ("📖 Reading", _hours_text(reading_seconds), reading_share),
+                 ("⏱️ Total", _hours_text(total_seconds), each)]
+        rank_pace = 0
         if economy is not None:
-            def days_text(days: int) -> str:
-                return f"{days} day" if days == 1 else f"{days} days"
-
-            boost = f" (+{streak.boost}% 金)" if streak.boost else ""
+            bought = COLORS.get(await economy.get_setting(f"profile_color:{user_id}") or "")
+            if bought and not is_blacklisted:
+                embed.color = bought.color
+            facts, streak = await economy.read(user_id, str(guild.id))
+            pace, rank_pace = economy.pace_this_month(facts.month_seconds), economy.pace_this_month(facts.month_rank)
             today = await economy.local_today(user_id, str(guild.id))
             shield = max((day for day in facts.protected if day >= today), default=None)
-            shield = f"\n🧊 Protected until {shield:%d %B}" if shield and streak.days else ""
-            embed.add_field(name="金", value=show_yen(yen_balance), inline=True)
-            embed.add_field(name="🔥 Current Streak", value=days_text(streak.days) + boost + shield, inline=True)
-            embed.add_field(name="🏆 Best Streak", value=days_text(streak.best), inline=True)
+            about_streak = []
+            if streak.best:
+                about_streak.append("best yet" if streak.days == streak.best else f"best {streak.best}")
+            if shield and streak.days:
+                about_streak.append(f"🧊 until {shield.day} {shield:%b}")
+            stats += [
+                ("📅 Anime this month", _hours_text(facts.month_seconds),
+                 f"about {_format_duration_value(int(pace // 60) * 60)} a day" if pace >= 60 else ""),
+                ("🔥 Streak", f"{streak.days} day" if streak.days == 1 else f"{streak.days} days", " · ".join(about_streak)),
+                ("💰 金", show_yen(await economy.balance(user_id, facts)), f"+{streak.boost}% streak bonus" if streak.boost else ""),
+            ]
 
-        # Class Progress: only their current rank
-        progress_value = self._build_class_progress_value(
-            rank_hours,
-            current_definition,
-            next_definition,
-            media_label="Anime",
-        )
+        embed.add_field(name="⚔️ Road to the next rank", inline=False,
+                        value=self._road_to_next_rank(rank_seconds, current_rank, progress.get("next"), rank_pace))
+        for name, value, small in stats:
+            embed.add_field(name=name, value=value + (f"\n-# {small}" if small else ""), inline=True)
 
-        embed.add_field(name="⚔️ Anime Class Progress", value=progress_value, inline=False)
-
-        # Simplified footer
-        embed.set_footer(text=f"Profile • {total_hours:.1f}h logged", icon_url=avatar_url)
-
-        # On your own profile: buttons for streak notifications and the wardrobe
+        # First row: their linked anime lists. Below it, only on your own profile: streak
+        # notifications, the wardrobe and stocks.
+        view = discord.ui.View(timeout=None)
+        for site, url in list_pages:
+            view.add_item(discord.ui.Button(label=site, url=url, row=0))
         if economy is not None and target_member.id == interaction.user.id:
-            view = discord.ui.View(timeout=None)
-            view.add_item(StreakNotifyButton(target_member.id, await economy.streak_notifications(user_id)))
-            view.add_item(WardrobeButton(target_member.id))
-            await interaction.followup.send(embed=embed, view=view)
-        else:
-            await interaction.followup.send(embed=embed)
+            for button in (StreakNotifyButton(target_member.id, await economy.streak_notifications(user_id)),
+                           WardrobeButton(target_member.id), StocksButton(target_member.id)):
+                button.row = 1
+                view.add_item(button)
+        await interaction.followup.send(embed=embed, **({"view": view} if view.children else {}))
 
     # ==================================================================================
     # The logging commands (/log_anime, /log_vn and the rest) are inherited from the parent
@@ -1084,7 +1019,7 @@ class ImmersionCog(ParentImmersionCog):
             timestamp=datetime.now(timezone.utc),
         )
         embed.add_field(name="New Class", value=new_name, inline=True)
-        label = "Anime Time Logged" if class_type == "anime" else "VN Time Logged"
+        label = "Rank Time" if class_type == "anime" else "VN Time Logged"
         embed.add_field(name=label, value=_format_duration_value(total_seconds), inline=True)
         if direction == "promotion" and change.get("bonus"):
             embed.add_field(name="金", value=f"+{show_yen(change['bonus'])}", inline=True)
@@ -1186,7 +1121,8 @@ class ImmersionCog(ParentImmersionCog):
         app_commands.Choice(name="Manga", value="manga"),
         app_commands.Choice(name="Anime", value="anime"),
         app_commands.Choice(name="Visual Novel", value="visual_novel"),
-        app_commands.Choice(name="Video", value="video")
+        app_commands.Choice(name="Video", value="video"),
+        app_commands.Choice(name="Game", value="game")
     ], activity_type=[
         app_commands.Choice(name="Reading", value="reading"),
         app_commands.Choice(name="Listening", value="listening")

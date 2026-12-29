@@ -1,17 +1,18 @@
 """
 LJTA (Learn Japanese Through Anime) - what 金 can be spent on (anime bot only)
 
-- /shop: colors, access to channels, and streak protection. Only the member sees it.
+- /shop: colors for names and profiles, access to channels, and streak protection. Only the
+  member sees it.
   /manage_shop (admins) posts a message with buttons that open it, e.g. in a read-only channel.
-- Wardrobe (button in /profile): wear or take off any color they own.
-- /pay, /yen_leaderboard, /bail, /mute, and /manage_yen for admins.
+- Wardrobe (button in /profile): switch between the colors they own.
+- /pay, /yen_leaderboard, /bail, /mute, /rename, and /manage_yen for admins.
 
 Every purchase is an entry in the 金 ledger (economy.py), which is also how the bot knows what
 a member owns. If something can't be carried out (say, a missing permission), it isn't charged.
 The bot makes the color roles itself the first time someone buys that color.
 
 The bot needs Manage Roles (colors, channel access), access to both channels it sells, and
-Timeout Members (/mute). Its own role has to be above the rank roles so that bought colors show.
+Timeout Members (/mute), and Manage Nicknames and View Audit Log (/rename). Its own role has to be above the rank roles so that bought colors show.
 """
 
 import asyncio
@@ -25,6 +26,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+import aiosqlite
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -42,6 +44,7 @@ logger = logging.getLogger(__name__)
 SIMPLE_COLOR_YEN = 5
 RARE_COLOR_YEN = 100
 CUSTOM_ROLE_YEN = 300
+PROFILE_COLOR_YEN = 10   # any of the colors below, for the member's /profile
 # Kept away from plain red, orange, yellow, green, blue, purple, pink...: those roles are free.
 SIMPLE_COLORS = [
     ("haizakura", "灰桜", "はいざくら", "Ash cherry blossom", 0xD1B0BF),
@@ -74,16 +77,24 @@ BAIL_YEN = 5
 MUTE_SECONDS_PER_YEN = 5
 MUTES_PER_DAY = 2
 MUTE_MAX = timedelta(days=28)              # Discord's limit for timeouts
+RENAME_YEN = 5
+EMOJI_YEN = 100                            # this and the next line: perks.py
+JAPANESE_ONLY_YEN, JAPANESE_ONLY_HOURS = 10, 24
 
 PAY_MESSAGE = "{sender} paid {receiver} {yen}!"
 BAIL_MESSAGE = "{user} posted bail for {target} ({yen}). Welcome back to society!"
 BAIL_SELF_MESSAGE = "{user} paid their own bail ({yen}) and walks free!"
 MUTE_MESSAGE = "{user} paid {yen} to silence {target} for {time}!"
+# (A mention shows the new name.)
+RENAME_MESSAGE = "{user} paid {yen}, and {old} is now called {target}, until someone pays to fix it!"
+RENAME_SELF_MESSAGE = "{user} paid {yen}, and {old} is now called {target}!"
+FIX_NAME_MESSAGE = "{user} paid {yen} to give {target} their old name back!"
+FIX_OWN_NAME_MESSAGE = "{user} paid {yen} to get their old name back!"
 
 
 @dataclass(frozen=True)
 class Item:
-    kind: str           # "color", "access" or "protect"
+    kind: str           # "color", "profile", "access" or "protect"
     key: str
     name: str
     yen: int
@@ -96,6 +107,9 @@ COLORS: Dict[str, Item] = {
     for group, yen in ((SIMPLE_COLORS, SIMPLE_COLOR_YEN), (RARE_COLORS, RARE_COLOR_YEN))
     for key, name, reading, english, value in group
 }
+PROFILE_COLORS: Dict[str, Item] = {
+    key: Item("profile", key, item.name, PROFILE_COLOR_YEN, item.about, item.color) for key, item in COLORS.items()
+}
 ACCESS: Dict[str, Tuple[int, Item]] = {
     "cage": (CAGE_CHANNEL_ID, Item("access", "cage", "Access to the cage", CAGE_YEN, "Read and write there, for good")),
     "staff": (STAFF_CHANNEL_ID, Item("access", "staff", "Access to the staff chat", STAFF_YEN, "Read and write there, for good")),
@@ -106,13 +120,14 @@ PROTECT: List[Item] = [
 ]
 CATEGORIES = {
     "colors": ("🎨", "Colors", "A new color for your name", list(COLORS.values())),
-    "permissions": ("🔑", "Permissions", "Channel access, bail and mute", [item for _, item in ACCESS.values()]),
+    "profile": ("🖼️", "Profile", "A new color for your profile", list(PROFILE_COLORS.values())),
+    "permissions": ("🔑", "Permissions", "Channel access, an emoji, and pranks", [item for _, item in ACCESS.values()]),
     "streak": ("🧊", "Streak", "Protect your streak on days off", PROTECT),
 }
 
 
-def color_chart() -> bytes:
-    """A picture of every color as it looks in Discord, for the shop."""
+def color_chart(left: str, right: str) -> bytes:
+    """A picture of every color as it looks in Discord, for the shop. left, right: titles of the columns."""
     from PIL import Image, ImageDraw, ImageFont
     fonts = Path(__file__).resolve().parents[3] / "assets" / "fonts"
     title = ImageFont.truetype(str(fonts / "NotoSansJP-Bold.ttf"), 26)
@@ -120,9 +135,9 @@ def color_chart() -> bytes:
     small = ImageFont.truetype(str(fonts / "NotoSansJP-Regular.ttf"), 18)
     image = Image.new("RGB", (900, 790), (0x31, 0x33, 0x38))   # Discord's dark background
     draw = ImageDraw.Draw(image)
-    for column, (group, yen) in enumerate(((SIMPLE_COLORS, SIMPLE_COLOR_YEN), (RARE_COLORS, RARE_COLOR_YEN))):
+    for column, (group, heading) in enumerate(((SIMPLE_COLORS, left), (RARE_COLORS, right))):
         x = 40 + column * 440
-        draw.text((x, 18), f"{yen}¥ each", font=title, fill=(0xB5, 0xBA, 0xC1))
+        draw.text((x, 18), heading, font=title, fill=(0xB5, 0xBA, 0xC1))
         for row, (_, name, reading, english, value) in enumerate(group):
             y, rgb = 66 + row * 71, ((value >> 16) & 255, (value >> 8) & 255, value & 255)
             draw.ellipse((x, y + 12, x + 40, y + 52), fill=rgb)
@@ -202,13 +217,25 @@ class ShopView(discord.ui.View):
                 )
                 files = [discord.File(io.BytesIO(await self.cog.chart()), filename="colors.png")]
                 embed.set_image(url="attachment://colors.png")
+            elif self.category == "profile":
+                embed.description = (
+                    f"A color for your `/profile`, {PROFILE_COLOR_YEN}¥ each. It's the stripe on the left: pick one below and this "
+                    "message shows you how it looks. You can switch between your colors with the Wardrobe button in `/profile`."
+                )
+                files = [discord.File(io.BytesIO(await self.cog.chart("profile")), filename="colors.png")]
+                embed.set_image(url="attachment://colors.png")
             elif self.category == "permissions":
                 embed.description = "\n".join(
                     [f"• {item.name} (<#{channel_id}>): {item.yen}¥" for channel_id, item in ACCESS.values()]
-                    + ["", "Two commands also cost 金:",
+                    + ["", "These commands also cost 金:",
                        f"• `/bail`: free someone (or yourself) from <#{CAGE_CHANNEL_ID}> for {BAIL_YEN}¥",
                        f"• `/mute`: time someone out. You choose how long: 1¥ for every {MUTE_SECONDS_PER_YEN} seconds, "
-                       f"up to {MUTES_PER_DAY} times a day"])
+                       f"up to {MUTES_PER_DAY} times a day",
+                       f"• `/rename`: give someone a new nickname for {RENAME_YEN}¥. It stays until someone pays {RENAME_YEN}¥ to change it "
+                       "or to give them their old name back",
+                       f"• `/japanese_only`: for {JAPANESE_ONLY_HOURS} hours, someone's messages are deleted unless they're in Japanese, "
+                       f"for {JAPANESE_ONLY_YEN}¥",
+                       f"• `/emoji`: add an emoji of your choice to the server for {EMOJI_YEN}¥"])
             else:
                 facts, streak = await economy.read(user_id, str(self.member.guild.id))
                 today = await economy.local_today(user_id, str(self.member.guild.id))
@@ -266,7 +293,7 @@ class ShopView(discord.ui.View):
         await self.show(interaction)
 
 
-class ShopButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:(?P<category>colors|permissions|streak)"):
+class ShopButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:(?P<category>colors|profile|permissions|streak)"):
     """On the posted shop message: opens the shop for whoever presses it, so only they see it.
     Keeps working after the bot restarts, and for people who can't write in the channel."""
 
@@ -291,27 +318,36 @@ class ShopButton(discord.ui.DynamicItem[discord.ui.Button], template=r"shop:(?P<
 # Wardrobe (from the button in /profile)
 # ---------------------------------------------------------------------------
 class WardrobeView(discord.ui.View):
-    """Only the member sees it: wear one of their colors, or none."""
+    """Only the member sees it: switch between their colors, for their name and for their profile."""
 
-    def __init__(self, cog: "ShopCog", member: discord.Member, owned: List[Item], wearing: Optional[str]):
+    def __init__(self, cog: "ShopCog", member: discord.Member, owned: Dict[str, set], wearing: Optional[str], profile: Optional[str]):
         super().__init__(timeout=600)
-        self.cog, self.member, self.owned = cog, member, owned
-        self.pick.options = [discord.SelectOption(label="No color", value="none", emoji="❌", default=wearing is None)] + [
-            discord.SelectOption(label=item.name, value=item.key, description=item.about, default=item.key == wearing)
-            for item in owned
-        ]
+        self.cog, self.member, self.wearing, self.profile = cog, member, wearing, profile
+        self.fill(self.pick, "No color", owned["color"], wearing)
+        self.fill(self.pick_profile, "Gold, like everyone's", owned["profile"], profile)
 
-    @staticmethod
-    def embed(wearing: Optional[str]) -> discord.Embed:
-        item = COLORS.get(wearing or "")
+    def fill(self, select: discord.ui.Select, nothing: str, owned: set, current: Optional[str]):
+        if not owned:
+            self.remove_item(select)
+            return
+        select.options = [discord.SelectOption(label=nothing, value="none", emoji="❌", default=current is None)] + [
+            discord.SelectOption(label=item.name, value=key, description=item.about, default=key == current)
+            for key, item in COLORS.items() if key in owned]
+
+    def embed(self) -> discord.Embed:
+        name, profile = COLORS.get(self.wearing or ""), COLORS.get(self.profile or "")
         return discord.Embed(
             title="👘 Wardrobe",
-            description=(f"You're wearing {item.name}." if item else "You're not wearing a color.")
-            + " Pick another one below, or take it off with No color.",
-            color=item.color if item else 0x99AAB5,
+            description=f"Your name: {name.name if name else 'no color'}\nYour profile: {profile.name if profile else 'gold'}",
+            color=(profile or name).color if profile or name else 0x99AAB5,
         )
 
-    @discord.ui.select(placeholder="Pick a color to wear", options=[discord.SelectOption(label="-")])
+    async def changed(self, interaction: discord.Interaction, select: discord.ui.Select):
+        for option in select.options:
+            option.default = option.value == select.values[0]
+        await interaction.edit_original_response(embed=self.embed(), view=self)
+
+    @discord.ui.select(placeholder="A color for your name", row=0, options=[discord.SelectOption(label="-")])
     async def pick(self, interaction: discord.Interaction, select: discord.ui.Select):
         await interaction.response.defer()
         wanted = None if select.values[0] == "none" else select.values[0]
@@ -320,9 +356,15 @@ class WardrobeView(discord.ui.View):
         except CannotPay as e:
             await interaction.followup.send(f"❌ {e}", ephemeral=True)
             return
-        for option in select.options:
-            option.default = option.value == select.values[0]
-        await interaction.edit_original_response(embed=self.embed(wanted), view=self)
+        self.wearing = wanted
+        await self.changed(interaction, select)
+
+    @discord.ui.select(placeholder="A color for your profile", row=1, options=[discord.SelectOption(label="-")])
+    async def pick_profile(self, interaction: discord.Interaction, select: discord.ui.Select):
+        await interaction.response.defer()
+        self.profile = None if select.values[0] == "none" else select.values[0]
+        await self.cog.set_profile_color(self.member, self.profile)
+        await self.changed(interaction, select)
 
 
 class WardrobeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wardrobe:(?P<user_id>[0-9]+)"):
@@ -345,13 +387,13 @@ class WardrobeButton(discord.ui.DynamicItem[discord.ui.Button], template=r"wardr
             text = "The wardrobe isn't available right now."
         else:
             await interaction.response.defer(ephemeral=True)
-            owned = [item for key, item in COLORS.items() if key in await shop.economy.owned(str(self.user_id), "color:")]
-            if not owned:
+            owned = await shop.owned_items(str(self.user_id))
+            if not owned["color"] and not owned["profile"]:
                 await interaction.followup.send("Your wardrobe is empty. You can buy colors in `/shop`.", ephemeral=True)
                 return
-            wearing = await shop.wearing(interaction.user)
-            await interaction.followup.send(embed=WardrobeView.embed(wearing), view=WardrobeView(shop, interaction.user, owned, wearing),
-                                            ephemeral=True)
+            view = WardrobeView(shop, interaction.user, owned, await shop.wearing(interaction.user),
+                                await shop.economy.get_setting(f"profile_color:{self.user_id}") or None)
+            await interaction.followup.send(embed=view.embed(), view=view, ephemeral=True)
             return
         await interaction.response.send_message(text, ephemeral=True)
 
@@ -362,7 +404,8 @@ class ShopCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.role_lock = asyncio.Lock()   # so two buyers can't create the same color role twice
-        self._chart: Optional[bytes] = None
+        self.rename_lock = asyncio.Lock()
+        self._charts: Dict[str, bytes] = {}
 
     async def cog_load(self):
         self.bot.add_dynamic_items(WardrobeButton, ShopButton)
@@ -371,10 +414,12 @@ class ShopCog(commands.Cog):
     def economy(self):
         return self.bot.get_cog("EconomyCog")
 
-    async def chart(self) -> bytes:
-        if self._chart is None:
-            self._chart = await asyncio.to_thread(color_chart)
-        return self._chart
+    async def chart(self, category: str = "colors") -> bytes:
+        if category not in self._charts:
+            titles = ((f"{SIMPLE_COLOR_YEN}¥ each", f"{RARE_COLOR_YEN}¥ each") if category == "colors"
+                      else (f"{PROFILE_COLOR_YEN}¥ each", ""))
+            self._charts[category] = await asyncio.to_thread(color_chart, *titles)
+        return self._charts[category]
 
     @staticmethod
     async def announce(interaction: discord.Interaction, text: str, *ping):
@@ -395,7 +440,7 @@ class ShopCog(commands.Cog):
     # ---------------- buying ----------------
 
     async def owned_items(self, user_id: str) -> Dict[str, set]:
-        return {"color": await self.economy.owned(user_id, "color:"), "access": await self.economy.owned(user_id, "access:")}
+        return {kind: await self.economy.owned(user_id, f"{kind}:") for kind in ("color", "profile", "access")}
 
     async def buy(self, member: discord.Member, item: Item) -> str:
         """Pay for an item and hand it over. Returns what to tell them; raises CannotPay."""
@@ -411,6 +456,9 @@ class ShopCog(commands.Cog):
             if item.kind == "color":
                 await self.wear(member, item.key)
                 return f"You bought {item.name} and you're wearing it now."
+            if item.kind == "profile":
+                await self.set_profile_color(member, item.key)
+                return f"You bought {item.name}, and your `/profile` has that color now."
             await self.give_access(member, item.key)
             return f"You can now read and write in <#{ACCESS[item.key][0]}>."
         except CannotPay as e:
@@ -476,6 +524,10 @@ class ShopCog(commands.Cog):
             raise CannotPay("I couldn't change your color because I'm missing a permission. Please tell an admin.")
         await self.economy.set_setting(f"wearing:{member.id}", key or "")
 
+    async def set_profile_color(self, member: discord.Member, key: Optional[str]):
+        """(/profile reads this setting; nothing means gold.)"""
+        await self.economy.set_setting(f"profile_color:{member.id}", key or "")
+
     # ---------------- channel access ----------------
 
     def has_access(self, member: discord.Member, key: str) -> bool:
@@ -514,6 +566,49 @@ class ShopCog(commands.Cog):
                 await self.wear(member, color)
         except CannotPay as e:
             logger.warning(f"[Shop] Couldn't restore purchases of {member} ({member.id}): {e}")
+        await self.keep_name(member)   # leaving and rejoining doesn't get rid of a /rename
+
+    # ---------------- bought names ----------------
+
+    async def bought_name(self, user_id: int) -> Optional[Tuple[Optional[str], str]]:
+        """(the nickname they had before, the one someone paid for), if they have one."""
+        async with aiosqlite.connect(self.economy.db_path) as db:
+            async with db.execute("SELECT original, nickname FROM yen_nicknames WHERE user_id = ?", (str(user_id),)) as cur:
+                return await cur.fetchone()
+
+    async def save_name(self, user_id: int, original: Optional[str] = None, nickname: Optional[str] = None):
+        """Without a nickname: forget about it, so they're free to change it again."""
+        async with aiosqlite.connect(self.economy.db_path) as db:
+            await db.execute("DELETE FROM yen_nicknames WHERE user_id = ?", (str(user_id),))
+            if nickname is not None:
+                await db.execute("INSERT INTO yen_nicknames (user_id, original, nickname) VALUES (?, ?, ?)", (str(user_id), original, nickname))
+            await db.commit()
+
+    async def keep_name(self, member: discord.Member):
+        """Put a bought nickname back if it's gone."""
+        async with self.rename_lock:
+            name = await self.bought_name(member.id)
+            if name is None or member.nick == name[1]:
+                return
+            try:
+                await member.edit(nick=name[1], reason="Someone paid for this name with /rename")
+            except discord.HTTPException as e:
+                logger.warning(f"[Shop] Couldn't put the bought name of {member} ({member.id}) back: {e}")
+
+    @commands.Cog.listener()
+    async def on_audit_log_entry_create(self, entry: discord.AuditLogEntry):
+        """Someone's nickname was changed in Discord itself. (Needs View Audit Log; without it, people
+        can simply change a bought name back.)"""
+        if (entry.action is not discord.AuditLogAction.member_update or not hasattr(entry.after, "nick")
+                or entry.user_id == self.bot.user.id or self.economy is None or not self.economy.runs_in(entry.guild)):
+            return
+        if entry.user_id != entry.target.id:
+            await self.save_name(entry.target.id)   # staff changed it: that counts
+            return
+        member = entry.guild.get_member(entry.target.id)
+        if member is not None:
+            await asyncio.sleep(1)   # (the member's new nickname can arrive after this event)
+            await self.keep_name(member)
 
     # ---------------- commands ----------------
 
@@ -544,12 +639,13 @@ class ShopCog(commands.Cog):
         channel = channel or interaction.channel
         about = {
             "colors": f"a new color for your name, {SIMPLE_COLOR_YEN}¥ or {RARE_COLOR_YEN}¥",
+            "profile": f"a color for your `/profile`, {PROFILE_COLOR_YEN}¥",
             "permissions": f"access to the cage for {CAGE_YEN}¥ or the staff chat for {STAFF_YEN}¥",
             "streak": f"protection for days off, from {min(yen for _, yen in PROTECTION)}¥",
         }
         embed = discord.Embed(
             title="🏮 Shop", color=0xE8B923,
-            description="Spend the 金 you earn by logging anime. Press a button to open that part of the shop; only you will see it.\n\n"
+            description="Spend the 金 you earn by logging anime and other media. Press a button to open that part of the shop; only you will see it.\n\n"
             + "\n".join(f"{emoji} {name}: {about[key]}" for key, (emoji, name, *_) in CATEGORIES.items())
             + "\n\n`/profile` shows how much 金 you have.")
         embed.set_image(url="attachment://colors.png")
@@ -695,6 +791,59 @@ class ShopCog(commands.Cog):
             return
         await self.announce(interaction, MUTE_MESSAGE.format(
             user=interaction.user.mention, target=user.mention, yen=show_yen(cents(yen)), time=say_time(seconds)), user)
+
+    @app_commands.command(name="rename", description=f"Give someone a new nickname, or their old name back, for {RENAME_YEN}¥")
+    @app_commands.guild_only()
+    @app_commands.describe(user="Who to rename (you can pick yourself)", nickname="Their new nickname. Leave it empty to give them their old name back")
+    async def rename(self, interaction: discord.Interaction, user: discord.Member, nickname: Optional[app_commands.Range[str, 1, 32]] = None):
+        if not await self.ready(interaction):
+            return
+        guild, old, own = interaction.guild, user.display_name, user.id == interaction.user.id
+        bought = await self.bought_name(user.id)
+        if bought and bought[1] != user.nick:
+            bought = None   # it was changed some other way since
+        fixing = nickname is None
+        new = (bought[0] if bought else None) if fixing else " ".join(nickname.split())
+        problem = None
+        if user.bot:
+            problem = "You can't rename bots."
+        elif fixing and not bought:
+            problem = f"Nobody renamed {'you' if own else user.mention}. To give {'yourself' if own else 'them'} a new name, fill in `nickname`."
+        elif new == "":
+            problem = "That nickname is empty."
+        elif not fixing and new == old:
+            problem = f"{user.mention} is already called that."
+        elif user.id == guild.owner_id or user.top_role >= guild.me.top_role:
+            problem = f"Discord doesn't let me rename {user.mention} (the server's owner, or a role above mine)."
+        if problem:
+            await interaction.response.send_message(problem, ephemeral=True, allowed_mentions=pings())
+            return
+        await interaction.response.defer(ephemeral=True)
+        payer, key = str(interaction.user.id), f"rename:{secrets.token_hex(8)}"
+        async with self.rename_lock:
+            try:
+                await self.economy.spend(payer, key, RENAME_YEN)
+            except CannotPay as e:
+                await interaction.followup.send(str(e), ephemeral=True)
+                return
+            before = user.nick
+            try:
+                await user.edit(nick=new, reason=f"/rename by {interaction.user} ({interaction.user.id})")
+            except discord.HTTPException as e:
+                logger.error(f"[Shop] /rename on {user} ({user.id}) failed: {e}")
+                await self.economy.take_back(payer, key)
+                await interaction.followup.send("I couldn't rename them. Either Discord doesn't accept that nickname, or I'm missing the "
+                                                "Manage Nicknames permission. You weren't charged.", ephemeral=True)
+                return
+            if fixing or own:
+                await self.save_name(user.id)
+            else:   # (renamed again: keep the name from before the first time)
+                last = await self.bought_name(user.id)
+                await self.save_name(user.id, last[0] if last and last[1] == before else before, new)
+        message = ((FIX_OWN_NAME_MESSAGE if own else FIX_NAME_MESSAGE) if fixing else (RENAME_SELF_MESSAGE if own else RENAME_MESSAGE))
+        await self.announce(interaction, message.format(
+            user=interaction.user.mention, yen=show_yen(cents(RENAME_YEN)), target=user.mention,
+            old=discord.utils.escape_markdown(discord.utils.escape_mentions(old))), user)
 
     @app_commands.command(name="manage_yen", description="[ADMIN] Give 金 to a member or take some away (e.g. for a custom role)")
     @app_commands.default_permissions(administrator=True)

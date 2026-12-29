@@ -2,8 +2,12 @@
 LJTA (Learn Japanese Through Anime) - 金, ranks in between, monthly roles and streaks (anime bot only)
 
 金 (shown as ¥)
-- 1¥ per hour of anime logged, times the member's streak boost at the time of the log. Only
-  whole ¥ are paid; the rest carries over (0.5h, then 1.5h more = +2¥).
+- 1¥ per hour of anime logged, and half of that for other media, times the member's streak boost
+  at the time of the log. Only whole ¥ are paid; the rest carries over (0.5h, then 1.5h more = +2¥).
+- Other media also count 10% towards ranks: 10 hours are worth 1 hour of anime. Monthly roles,
+  the 15h reward and the top 3 only count anime.
+- Other media count if they were logged with this bot since it started counting them (meta
+  "yen_rate" and "rank_rate"), so nobody suddenly got 金 and ranks for years of old logs.
 - Bonuses: reaching a rank or a rank in between, streak roles, the 15h reward role, the
   monthly top 3, and the monthly paycheck.
 - Worked out from the logs themselves (each log remembers its boost and its streak day), so
@@ -15,9 +19,9 @@ towards ranks, 金, streaks, monthly roles, the 15h reward or the top 3 (meta "n
 
 Streaks
 - A streak counts the days from its first logged day to the latest one. It grows whenever
-  the member logs anime.
+  the member logs something, anime or not.
 - It's split into stretches that end at each streak role: days 1-7, 8-14, 15-21, 22-30,
-  31-60, and so on every 30 days. In each stretch at least half the days need an anime log.
+  31-60, and so on every 30 days. In each stretch at least half the days need a log.
   When a day passes that makes it more than half missed, the streak ends and the next log starts
   a new one. The member is warned 24 hours before, when that last day starts.
 - A day counts if it's logged the same day or the day after (in the member's timezone), so
@@ -44,7 +48,7 @@ import aiosqlite
 import discord
 from discord.ext import commands, tasks
 
-from cogs.immersion import ANIME_CLASS_ROLE_DEFINITIONS
+from cogs.immersion import ANIME_CLASS_ROLE_DEFINITIONS, _format_duration_value
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +96,8 @@ STREAK_ROLE_IDS: Dict[int, Optional[int]] = {
 }
 
 YEN_PER_HOUR = 1
+OTHER_MEDIA_PERCENT = 50                # manga, VNs, books, games, videos and manual logs earn this share of it
+OTHER_MEDIA_RANK_PERCENT = 10           # and this share of their time counts towards ranks
 # ¥ for reaching each rank: hours -> ¥
 RANK_BONUSES: Dict[int, float] = {
     1: 1, 10: 5, 25: 10, 50: 20, 100: 50, 200: 100, 400: 200, 700: 300, 1000: 400, 1500: 500, 2000: 1000,
@@ -114,15 +120,17 @@ STREAK_BACK_MESSAGE = "🔥 {user} your {days}-day streak is back! Your current 
 # Posted when a member's last day off starts, so 24 hours before the streak ends.
 # {when} is a live countdown, like "in 24 hours".
 STREAK_WARNING_MESSAGE = (
-    "⏰ Log some anime to keep these streaks:\n{lines}\n"
+    "⏰ Log some immersion to keep these streaks:\n{lines}\n"
     "(You can turn these reminders off with the button in `/profile`.)"
 )
 STREAK_WARNING_LINE = "• {user} your {days}-day streak (+{boost}% 金) ends {when}"
-STREAK_ENDED_LINE = "💔 {user}'s {days}-day streak has ended. Log some anime to start a new one!"
+STREAK_ENDED_LINE = "💔 {user}'s {days}-day streak has ended. Log some immersion to start a new one!"
 OLD_LOG_NOTE = (
     f"This log is dated over {OLD_LOG_DAYS} days ago, so it's saved in your history but doesn't count "
     "towards your rank, 金 or streak."
 )
+NO_DURATION_NOTE = "Add a duration to your logs to earn 金 for them."
+RANK_LINE = "Rank: +{time} ({rate}% rate)"   # for media other than anime
 
 
 # ---------------------------------------------------------------------------
@@ -158,9 +166,12 @@ def show_yen(amount: int) -> str:
     return f"{'-' if amount < 0 else ''}{text}¥"
 
 
+POINTS_PER_YEN = 3600 * 100 * 100   # an hour at 100% with no boost
+
+
 def earned_whole_yen(points: int) -> int:
-    """points = seconds x (100 + boost %) summed over logs -> whole ¥ earned."""
-    return points * YEN_PER_HOUR // 360000
+    """points = seconds x (100 + boost %) x rate % summed over logs -> whole ¥ earned."""
+    return points * YEN_PER_HOUR // POINTS_PER_YEN
 
 
 def boost_for(days: int) -> int:
@@ -274,21 +285,34 @@ def month_name(month: str) -> str:
     return datetime.strptime(month, "%Y-%m").strftime("%B %Y")
 
 
-# SQL: anime logs that count. This runs over every log after each /log_anime, so it only looks
+# SQL: logs that count. This runs over every log after each /log_anime, so it only looks
 # inside logs added well after their date (the only ones that can be marked "no_level"), with a
 # plain text search instead of reading JSON. (json_set writes it without the space.)
 COUNTED = ("NOT (julianday(created_at) - julianday(date) > 13 "
            "AND (instr(COALESCE(meta, ''), '\"no_level\": true') > 0 OR instr(COALESCE(meta, ''), '\"no_level\":true') > 0))")
 # SQL: the log's meta, or {} if it's broken, so one bad log can't fail a whole query
 _META = "CASE WHEN json_valid(meta) THEN meta ELSE '{}' END"
+# SQL: anime, or another medium that earns 金 (and counts towards ranks)
+_EARNS = "(media_type = 'anime' OR instr(COALESCE(meta, ''), '\"yen_rate\"') > 0)"
+
+
+def _rate(name: str) -> str:
+    """SQL: the log's rate in %: 100 for anime, else what its meta says."""
+    return f"CASE WHEN media_type = 'anime' THEN 100 ELSE COALESCE(json_extract({_META}, '$.{name}'), 0) END"
+
+
+# SQL: what the log earns, in seconds x boost % x rate %; and what it adds to the rank, in seconds x rate %
+_POINTS = f"duration * (100 + COALESCE(json_extract({_META}, '$.yen_boost'), 0)) * {_rate('yen_rate')}"
+_RANK = f"duration * {_rate('rank_rate')}"
 
 
 @dataclass
 class Facts:
-    """What a member's anime logs add up to."""
-    seconds: int = 0         # towards ranks
-    points: int = 0          # towards 金: seconds x (100 + boost %)
-    month_seconds: int = 0   # this month
+    """What a member's logs add up to."""
+    seconds: int = 0         # towards ranks: anime, and 10% of other media
+    points: int = 0          # all media, towards 金: seconds x (100 + boost %) x rate %
+    month_seconds: int = 0   # anime this month
+    month_rank: int = 0      # towards ranks this month
     days: Set[date] = field(default_factory=set)   # days that count towards streaks
     protected: Set[date] = field(default_factory=set)   # days with streak protection
 
@@ -402,6 +426,14 @@ class EconomyCog(commands.Cog):
                     warned_day TEXT NOT NULL DEFAULT ''       -- last day they were warned
                 );
                 CREATE TABLE IF NOT EXISTS yen_settings (key TEXT PRIMARY KEY, value TEXT);
+                -- Members who can only write in Japanese (/japanese_only)
+                CREATE TABLE IF NOT EXISTS yen_japanese_only (user_id TEXT PRIMARY KEY, until TEXT NOT NULL);
+                -- Members with a nickname someone else paid for (/rename), and the one they had before
+                CREATE TABLE IF NOT EXISTS yen_nicknames (
+                    user_id TEXT PRIMARY KEY,
+                    original TEXT,
+                    nickname TEXT NOT NULL
+                );
                 -- Days with streak protection (bought in /shop)
                 CREATE TABLE IF NOT EXISTS yen_protected (
                     user_id TEXT NOT NULL,
@@ -506,9 +538,8 @@ class EconomyCog(commands.Cog):
         totals: Dict[str, int] = {}
         async with aiosqlite.connect(self.immersion.db.db_path) as db:
             async with db.execute(
-                f"""SELECT user_id, SUM(duration * (100 + COALESCE(json_extract({_META}, '$.yen_boost'), 0)))
-                    FROM immersion_activities
-                    WHERE media_type = 'anime' AND deleted_at IS NULL AND {COUNTED} GROUP BY user_id""",
+                f"""SELECT user_id, SUM({_POINTS}) FROM immersion_activities
+                    WHERE {_EARNS} AND deleted_at IS NULL AND {COUNTED} GROUP BY user_id""",
             ) as cur:
                 async for user_id, points in cur:
                     totals[str(user_id)] = earned_whole_yen(int(points or 0)) * 100
@@ -527,7 +558,7 @@ class EconomyCog(commands.Cog):
         async with self.lock:
             facts, streak = await self.read(user_id, guild_id)
             if not streak.days:
-                raise CannotPay("You don't have a streak to protect right now. Log some anime to start one first.")
+                raise CannotPay("You don't have a streak to protect right now. Log some immersion to start one first.")
             today = await self.local_today(user_id, guild_id)
             first = max([today, *(day + timedelta(days=1) for day in facts.protected)])
             if first == today and today in facts.days:
@@ -550,15 +581,20 @@ class EconomyCog(commands.Cog):
     def immersion(self):
         return self.bot.get_cog("ImmersionCog")
 
-    async def seconds_by_user(self, month: Optional[str] = None) -> Dict[str, int]:
-        """Everyone's anime time that counts, in seconds: all of it, or one month's ("YYYY-MM")."""
-        dates, args = "", []
-        if month:
-            dates, args = " AND date >= ? AND date < ?", [f"{month}-01", f"{shift_month(month, 1)}-01"]
+    async def rank_seconds_by_user(self) -> Dict[str, int]:
+        """Everyone's time that counts towards ranks: anime, and 10% of other media."""
+        return await self._sum_by_user(f"SUM({_RANK}) / 100", _EARNS)
+
+    async def anime_seconds_by_user(self, month: str) -> Dict[str, int]:
+        """Everyone's anime time that counts in one month ("YYYY-MM")."""
+        return await self._sum_by_user("SUM(duration)", "media_type = 'anime' AND date >= ? AND date < ?",
+                                       (f"{month}-01", f"{shift_month(month, 1)}-01"))
+
+    async def _sum_by_user(self, total: str, where: str, args: tuple = ()) -> Dict[str, int]:
         async with aiosqlite.connect(self.immersion.db.db_path) as db:
             async with db.execute(
-                "SELECT user_id, SUM(duration) FROM immersion_activities "
-                f"WHERE media_type = 'anime' AND deleted_at IS NULL AND {COUNTED}{dates} GROUP BY user_id", args,
+                f"SELECT user_id, {total} FROM immersion_activities "
+                f"WHERE {where} AND deleted_at IS NULL AND {COUNTED} GROUP BY user_id", args,
             ) as cur:
                 totals = {str(user_id): int(seconds or 0) async for user_id, seconds in cur}
         for blocked in await self.immersion.db.get_blacklisted_user_ids():
@@ -566,28 +602,32 @@ class EconomyCog(commands.Cog):
         return totals
 
     async def load_facts(self, user_id: str) -> Facts:
-        """Everything one member's anime logs add up to (nothing for blacklisted members)."""
+        """Everything one member's logs add up to (nothing for blacklisted members)."""
         if user_id in await self.immersion.db.get_blacklisted_user_ids():
             return Facts()
         month = month_key(now_utc())
-        where = f"user_id = ? AND media_type = 'anime' AND deleted_at IS NULL AND {COUNTED}"
+        dates = (f"{month}-01", f"{shift_month(month, 1)}-01")
+        where = f"user_id = ? AND {_EARNS} AND deleted_at IS NULL AND {COUNTED}"
         async with aiosqlite.connect(self.immersion.db.db_path) as db:
             async with db.execute(
-                f"""SELECT SUM(duration),
-                           SUM(duration * (100 + COALESCE(json_extract({_META}, '$.yen_boost'), 0))),
-                           SUM(CASE WHEN date >= ? AND date < ? THEN duration ELSE 0 END)
+                f"""SELECT SUM({_RANK}) / 100,
+                           SUM({_POINTS}),
+                           SUM(CASE WHEN media_type = 'anime' AND date >= ? AND date < ? THEN duration ELSE 0 END),
+                           SUM(CASE WHEN date >= ? AND date < ? THEN {_RANK} ELSE 0 END) / 100
                     FROM immersion_activities WHERE {where}""",
-                (f"{month}-01", f"{shift_month(month, 1)}-01", user_id),
+                (*dates, *dates, user_id),
             ) as cur:
                 facts = Facts(*(int(value or 0) for value in await cur.fetchone()))
             # The log's own streak day; logs from before streaks existed count for their date
             # if they were logged within about a day of it. Time given by an admin doesn't count.
+            # (Manga, books and VNs can be logged without a duration: those days count too.)
             async with db.execute(
                 f"""SELECT DISTINCT COALESCE(
                            json_extract({_META}, '$.streak_day'),
                            CASE WHEN ABS(julianday(created_at) - julianday(date)) < 2 THEN substr(date, 1, 10) END)
                     FROM immersion_activities
-                    WHERE {where} AND duration > 0 AND json_extract({_META}, '$.admin_adjustment') IS NULL""",
+                    WHERE {where} AND (duration > 0 OR media_type IS NOT 'anime')
+                          AND json_extract({_META}, '$.admin_adjustment') IS NULL""",
                 (user_id,),
             ) as cur:
                 for (day,) in await cur.fetchall():
@@ -650,6 +690,13 @@ class EconomyCog(commands.Cog):
         facts = await self.load_facts(user_id)
         return facts, streak_of(facts.days, await self.local_today(user_id, guild_id), facts.protected)
 
+    @staticmethod
+    def pace_this_month(seconds: int) -> float:
+        """This month's seconds so far -> seconds a day (the 1st counts as a whole day)."""
+        now = now_utc()
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        return seconds / max((now - month_start) / timedelta(days=1), 1)
+
     async def balance(self, user_id: str, facts: Facts) -> int:
         """Their 金 in hundredths of ¥."""
         return earned_whole_yen(facts.points) * 100 + await self.ledger_total(user_id)
@@ -657,7 +704,8 @@ class EconomyCog(commands.Cog):
     # ---------------- on each log (called by the anime ImmersionCog) ----------------
 
     async def prepare_log(self, activity):
-        """Before an anime log is saved: note whether it counts, its streak day and its boost."""
+        """Before a log is saved: note whether it counts, its streak day, its boost and its rates."""
+        anime = activity.media_type == "anime"
         user_id, guild_id = str(activity.user_id), activity.guild_id
         tz = await self.immersion.time_service.get_time_location(user_id, guild_id)
         today = now_utc().astimezone(tz).date()
@@ -669,32 +717,41 @@ class EconomyCog(commands.Cog):
             return
         facts = await self.load_facts(user_id)
         days = facts.days
-        if ago <= 1 and activity.duration > 0:
+        if ago <= 1 and (activity.duration > 0 or not anime):
             days = days | {min(day, today)}   # this log counts for its own streak
         activity.set_meta("yen_boost", streak_of(days, today, facts.protected).boost)
+        if not anime:
+            activity.set_meta("yen_rate", OTHER_MEDIA_PERCENT)
+            activity.set_meta("rank_rate", OTHER_MEDIA_RANK_PERCENT)
 
     async def log_field(self, activity) -> Optional[Tuple[str, str]]:
         """The 金 section of the log message: what this log earned, and the new total."""
-        if (activity.meta or {}).get("no_level"):
+        meta = activity.meta or {}
+        if meta.get("no_level"):
             return "金", OLD_LOG_NOTE
         user_id = str(activity.user_id)
         async with self.lock:
             facts, streak = await self.read(user_id, activity.guild_id)
             changes = await self.settle(user_id, facts, streak)
             balance = await self.balance(user_id, facts)
-        boost = int((activity.meta or {}).get("yen_boost") or 0)
-        weight = 100 + boost
+        anime, boost = activity.media_type == "anime", int(meta.get("yen_boost") or 0)
+        weight = (100 + boost) * (100 if anime else int(meta.get("yen_rate") or 0))
         before = facts.points - int(activity.duration) * weight
         earned = earned_whole_yen(facts.points) - earned_whole_yen(before)
-        lines = [f"+{earned:,}¥" + (f" (with your +{boost}% streak boost)" if boost else "")]
-        if not earned:
-            to_next = math.ceil((360000 - facts.points * YEN_PER_HOUR % 360000) / (weight * YEN_PER_HOUR) / 60)
-            lines[0] += f" (next ¥ after {to_next}m more anime)"
+        notes = ([] if anime else ["half rate"]) + ([f"with your +{boost}% streak boost"] if boost else [])
+        if not earned and weight:
+            missing = POINTS_PER_YEN - facts.points * YEN_PER_HOUR % POINTS_PER_YEN
+            to_next = math.ceil(missing / (weight * YEN_PER_HOUR) / 60)
+            notes.append(f"next ¥ after {to_next}m more{' anime' if anime else ''}")
+        lines = [f"+{earned:,}¥" + (f" ({', '.join(notes)})" if notes else "") if activity.duration else NO_DURATION_NOTE]
         for (kind, value), amount in sorted(changes.items()):
             if amount > 0:
                 what = f"the {value:,}h rank" if kind == "rank" else f"a {value}-day streak"
                 lines.append(f"+{show_yen(amount)} bonus for {what}")
         lines.append(f"Total: {show_yen(balance)}")
+        if not anime and activity.duration:
+            rate = int(meta.get("rank_rate") or 0)
+            lines.append(RANK_LINE.format(time=_format_duration_value(int(activity.duration) * rate // 100), rate=rate))
         if streak.days:
             lines.append(f"🔥 Streak: {streak.days} day{'s' if streak.days != 1 else ''}")
         return "金", "\n".join(lines)
@@ -755,7 +812,7 @@ class EconomyCog(commands.Cog):
         is added, any other in the same group is removed."""
         groups = [
             (tier[1] if tier else None, [role_id for _, role_id, _ in MONTHLY_ROLES if role_id], "Anime logged this month"),
-            (STREAK_ROLE_IDS.get(streak.role_days), [r for r in STREAK_ROLE_IDS.values() if r], "Anime streak"),
+            (STREAK_ROLE_IDS.get(streak.role_days), [r for r in STREAK_ROLE_IDS.values() if r], "Streak"),
         ]
         have = {role.id: role for role in member.roles}
         for wanted, group, reason in groups:
@@ -824,7 +881,7 @@ class EconomyCog(commands.Cog):
         month = shift_month(current, -1)
         if not guild.chunked:
             await guild.chunk(cache=True)
-        logged = await self.seconds_by_user(month)
+        logged = await self.anime_seconds_by_user(month)
         paid: Dict[int, int] = {}
         for member in guild.members:
             tier = monthly_tier(logged.get(str(member.id), 0))
@@ -853,7 +910,7 @@ class EconomyCog(commands.Cog):
         the streak warnings that are due."""
         if not guild.chunked:
             await guild.chunk(cache=True)
-        loggers = await self.seconds_by_user()
+        loggers = await self.all_balances()   # everyone with a log that counts, of any medium
         role_ids = {r for _, r, _ in MONTHLY_ROLES if r} | {r for r in STREAK_ROLE_IDS.values() if r}
         warn: List[Tuple[discord.Member, Streak, int]] = []
         ended: List[Tuple[discord.Member, int]] = []
