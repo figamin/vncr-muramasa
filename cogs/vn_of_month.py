@@ -24,6 +24,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.database import Database
+from utils.platform import get_platform
 from utils.helpers import (
     bangumi_subject_url,
     egs_game_url,
@@ -82,7 +83,7 @@ class VnOfMonthCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        self.db = Database()
+        self.db = Database(platform=get_platform(bot))
 
     def _get_start_number(self, guild_id: Any) -> int:
         if guild_id is None:

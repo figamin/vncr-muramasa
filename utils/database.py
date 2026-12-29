@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Set
 from pathlib import Path
 
 from utils.backup_schedule import BACKUP_INTERVAL_HOURS, next_backup_run_after
+from utils.platform import PLATFORM_DISCORD, PLATFORM_FLUXER, namespace_id, strip_namespace
 
 # Import NSFW detection function (avoid circular import)
 try:
@@ -55,8 +56,9 @@ class Database:
     SQLite database manager for VN of the month data
     """
     
-    def __init__(self, db_path: str = "data/vnbot.db"):
+    def __init__(self, db_path: str = "data/vnbot.db", platform: str = PLATFORM_DISCORD):
         self.db_path = db_path
+        self.platform = platform if platform in (PLATFORM_DISCORD, PLATFORM_FLUXER) else PLATFORM_DISCORD
         # Ensure the data directory exists
         Path(db_path).parent.mkdir(exist_ok=True)
         
@@ -510,6 +512,30 @@ class Database:
                 )
             """)
 
+            # Cross-platform account linking tables (Discord <-> Fluxer)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS account_links (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    canonical_user_id TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    platform_user_id TEXT NOT NULL,
+                    linked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(platform, platform_user_id)
+                )
+            """)
+            await db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_account_links_canonical
+                ON account_links(canonical_user_id)
+            """)
+            await db.execute("""
+                CREATE TABLE IF NOT EXISTS account_link_codes (
+                    code TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    platform_user_id TEXT NOT NULL,
+                    expires_at TIMESTAMP NOT NULL
+                )
+            """)
+
             await db.commit()
 
             # Run migrations to ensure all columns exist
@@ -531,6 +557,41 @@ class Database:
                     logger.info("Adding match_plurals column to message_filters table")
                     await db.execute("ALTER TABLE message_filters ADD COLUMN match_plurals INTEGER NOT NULL DEFAULT 0")
                     await db.commit()
+
+            # Add platform namespace column to guild-scoped tables for multi-platform parity.
+            _platform_tables = (
+                'backup_channels',
+                'error_log_channels',
+                'message_filters',
+                'message_filter_settings',
+                'message_filter_excluded_roles',
+                'message_filter_excluded_channels',
+                'message_filter_logs',
+                'media_flag_settings',
+                'media_flag_items',
+                'media_flag_votes',
+                'media_flag_excluded_roles',
+                'media_flag_ignored_roles',
+                'media_flag_optout_users',
+                'media_flag_reports',
+                'repost_authors',
+                'verification_applications',
+                'onboarding_settings',
+                'group_read_cycles',
+                'group_read_completions',
+                'vn_suggestions',
+                'vn_votes',
+                'user_completions',
+            )
+            for _tbl in _platform_tables:
+                async with db.execute(f"PRAGMA table_info({_tbl})") as cursor:
+                    cols = await cursor.fetchall()
+                    if cols and 'platform' not in [c[1] for c in cols]:
+                        logger.info("Adding platform column to %s table", _tbl)
+                        await db.execute(
+                            f"ALTER TABLE {_tbl} ADD COLUMN platform TEXT NOT NULL DEFAULT 'discord'"
+                        )
+                        await db.commit()
 
             # Check if suggester_name column exists in vn_of_month table
             async with db.execute("PRAGMA table_info(vn_of_month)") as cursor:
@@ -4299,3 +4360,203 @@ class Database:
         except Exception as e:
             logger.error(f"Error computing group read progress for cycle {cycle_id}: {e}")
             return empty
+
+    # ── Cross-platform account linking (Discord <-> Fluxer) ──────────────────
+
+    async def resolve_canonical_user_id(self, platform: str, raw_user_id: Any) -> str:
+        """Resolve a platform user ID to its canonical immersion user ID.
+
+        If the user has linked their Discord and Fluxer accounts, both resolve
+        to the same canonical ID. Otherwise Discord returns ``str(raw_user_id)``
+        and Fluxer returns ``f"fluxer:{raw_user_id}"``.
+        """
+        plat = platform if platform in (PLATFORM_DISCORD, PLATFORM_FLUXER) else PLATFORM_DISCORD
+        raw_str = strip_namespace(raw_user_id)[1]
+        if not raw_str:
+            return ""
+        try:
+            async with aiosqlite.connect(self.db_path) as db:
+                async with db.execute(
+                    "SELECT canonical_user_id FROM account_links WHERE platform = ? AND platform_user_id = ?",
+                    (plat, raw_str),
+                ) as cursor:
+                    row = await cursor.fetchone()
+                    if row and row[0]:
+                        return str(row[0])
+        except Exception as exc:
+            logger.debug("resolve_canonical_user_id lookup failed: %s", exc)
+        return namespace_id(plat, raw_str)
+
+    async def create_account_link_code(
+        self, platform: str, raw_user_id: Any, ttl_minutes: int = 15
+    ) -> str:
+        """Generate a one-time 6-character code for linking Discord and Fluxer accounts."""
+        import secrets
+        import string
+
+        plat = platform if platform in (PLATFORM_DISCORD, PLATFORM_FLUXER) else PLATFORM_DISCORD
+        raw_str = strip_namespace(raw_user_id)[1]
+        alphabet = string.ascii_uppercase + string.digits
+        expires_at = (datetime.now(timezone.utc) + timedelta(minutes=ttl_minutes)).isoformat()
+
+        async with aiosqlite.connect(self.db_path) as db:
+            # Remove any stale codes for this user or expired codes
+            await db.execute(
+                "DELETE FROM account_link_codes WHERE (platform = ? AND platform_user_id = ?) OR expires_at < ?",
+                (plat, raw_str, datetime.now(timezone.utc).isoformat()),
+            )
+            code = ""
+            for _ in range(10):
+                candidate = "".join(secrets.choice(alphabet) for _ in range(6))
+                async with db.execute(
+                    "SELECT 1 FROM account_link_codes WHERE code = ?", (candidate,)
+                ) as cur:
+                    if not await cur.fetchone():
+                        code = candidate
+                        break
+            if not code:
+                code = secrets.token_hex(4).upper()
+            await db.execute(
+                "INSERT INTO account_link_codes (code, platform, platform_user_id, expires_at) VALUES (?, ?, ?, ?)",
+                (code, plat, raw_str, expires_at),
+            )
+            await db.commit()
+        return code
+
+    async def redeem_account_link_code(
+        self, target_platform: str, target_user_id: Any, code: str
+    ) -> Dict[str, Any]:
+        """Redeem a link code from the other platform and merge immersion data."""
+        target_plat = target_platform if target_platform in (PLATFORM_DISCORD, PLATFORM_FLUXER) else PLATFORM_DISCORD
+        target_raw = strip_namespace(target_user_id)[1]
+        clean_code = (code or "").strip().upper()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT code, platform, platform_user_id, expires_at FROM account_link_codes WHERE code = ?",
+                (clean_code,),
+            ) as cur:
+                row = await cur.fetchone()
+
+            if not row:
+                return {"ok": False, "error": "Invalid link code."}
+            if str(row["expires_at"]) < now_iso:
+                await db.execute("DELETE FROM account_link_codes WHERE code = ?", (clean_code,))
+                await db.commit()
+                return {"ok": False, "error": "That link code has expired. Generate a new one."}
+
+            src_plat = str(row["platform"])
+            src_raw = str(row["platform_user_id"])
+            if src_plat == target_plat:
+                return {"ok": False, "error": "You must redeem this code on the *other* platform."}
+
+            # Choose canonical ID: prefer Discord plain ID if one side is Discord.
+            discord_id = src_raw if src_plat == PLATFORM_DISCORD else target_raw
+            fluxer_ns = namespace_id(PLATFORM_FLUXER, src_raw if src_plat == PLATFORM_FLUXER else target_raw)
+            canonical_id = str(discord_id)
+
+            # Record both mappings
+            await db.execute(
+                """
+                INSERT INTO account_links (canonical_user_id, platform, platform_user_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(platform, platform_user_id)
+                DO UPDATE SET canonical_user_id = excluded.canonical_user_id, linked_at = CURRENT_TIMESTAMP
+                """,
+                (canonical_id, src_plat, src_raw),
+            )
+            await db.execute(
+                """
+                INSERT INTO account_links (canonical_user_id, platform, platform_user_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(platform, platform_user_id)
+                DO UPDATE SET canonical_user_id = excluded.canonical_user_id, linked_at = CURRENT_TIMESTAMP
+                """,
+                (canonical_id, target_plat, target_raw),
+            )
+
+            # Migrate existing Fluxer-namespaced immersion records into canonical ID
+            migrated_activities = 0
+            if fluxer_ns != canonical_id:
+                cur = await db.execute(
+                    "UPDATE immersion_activities SET user_id = ? WHERE user_id = ?",
+                    (canonical_id, fluxer_ns),
+                )
+                migrated_activities = cur.rowcount or 0
+                await db.execute(
+                    "UPDATE immersion_goals SET user_id = ? WHERE user_id = ?",
+                    (canonical_id, fluxer_ns),
+                )
+                await db.execute(
+                    "UPDATE immersion_imports SET user_id = ? WHERE user_id = ?",
+                    (canonical_id, fluxer_ns),
+                )
+                await db.execute(
+                    "UPDATE OR IGNORE immersion_guild_members SET user_id = ? WHERE user_id = ?",
+                    (canonical_id, fluxer_ns),
+                )
+                await db.execute(
+                    "DELETE FROM immersion_guild_members WHERE user_id = ?",
+                    (fluxer_ns,),
+                )
+                await db.execute(
+                    "UPDATE OR IGNORE kizuna_links SET user_id = ? WHERE user_id = ?",
+                    (canonical_id, fluxer_ns),
+                )
+                await db.execute(
+                    "DELETE FROM kizuna_links WHERE user_id = ?",
+                    (fluxer_ns,),
+                )
+
+            await db.execute("DELETE FROM account_link_codes WHERE code = ?", (clean_code,))
+            await db.commit()
+
+        return {
+            "ok": True,
+            "canonical_user_id": canonical_id,
+            "linked_platforms": [src_plat, target_plat],
+            "migrated_activities": migrated_activities,
+        }
+
+    async def get_account_link_status(self, platform: str, raw_user_id: Any) -> Dict[str, Any]:
+        """Return canonical user ID and all linked platform accounts for this user."""
+        plat = platform if platform in (PLATFORM_DISCORD, PLATFORM_FLUXER) else PLATFORM_DISCORD
+        raw_str = strip_namespace(raw_user_id)[1]
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT canonical_user_id FROM account_links WHERE platform = ? AND platform_user_id = ?",
+                (plat, raw_str),
+            ) as cur:
+                row = await cur.fetchone()
+            if not row:
+                return {
+                    "linked": False,
+                    "canonical_user_id": namespace_id(plat, raw_str),
+                    "accounts": [{"platform": plat, "platform_user_id": raw_str}],
+                }
+            canonical = str(row["canonical_user_id"])
+            async with db.execute(
+                "SELECT platform, platform_user_id, linked_at FROM account_links WHERE canonical_user_id = ? ORDER BY platform",
+                (canonical,),
+            ) as cur:
+                accounts = [dict(r) for r in await cur.fetchall()]
+            return {
+                "linked": len(accounts) > 1,
+                "canonical_user_id": canonical,
+                "accounts": accounts,
+            }
+
+    async def unlink_account(self, platform: str, raw_user_id: Any) -> bool:
+        """Remove this platform user's link entry (does not delete immersion history)."""
+        plat = platform if platform in (PLATFORM_DISCORD, PLATFORM_FLUXER) else PLATFORM_DISCORD
+        raw_str = strip_namespace(raw_user_id)[1]
+        async with aiosqlite.connect(self.db_path) as db:
+            cur = await db.execute(
+                "DELETE FROM account_links WHERE platform = ? AND platform_user_id = ?",
+                (plat, raw_str),
+            )
+            await db.commit()
+            return (cur.rowcount or 0) > 0

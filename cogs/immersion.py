@@ -17,6 +17,7 @@ import io
 import aiohttp
 
 from utils.database import Database
+from utils.platform import get_platform, is_member, namespace_id
 from utils.immersion_models import (
     Activity,
     ActivityType,
@@ -454,7 +455,7 @@ class ImmersionCog(commands.Cog):
     
     def __init__(self, bot):
         self.bot = bot
-        self.db = Database()
+        self.db = Database(platform=get_platform(bot))
         self._display_name_cache: Dict[int, str] = {}
         self._membership_lookup_cache: Dict[Tuple[int, int], bool] = {}
         
@@ -4542,11 +4543,11 @@ class ImmersionCog(commands.Cog):
         target_member: Optional[discord.Member] = None
         if user:
             # If user provided, try to get them as a member
-            if isinstance(user, discord.Member):
+            if is_member(user):
                 target_member = user
             else:
                 target_member = guild.get_member(user.id)
-        elif isinstance(interaction.user, discord.Member):
+        elif is_member(interaction.user):
             target_member = interaction.user
         else:
             target_member = guild.get_member(interaction.user.id)

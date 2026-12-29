@@ -16,6 +16,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.database import Database
+from utils.platform import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +95,7 @@ class KizunaCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        self.db = Database()
+        self.db = Database(platform=get_platform(bot))
         # Per-bot-run dedup so the unlinked-user hint posts at most once per
         # kizuna username. Reset on cog reload (acceptable trade-off).
         self._unlinked_hint_seen: Set[str] = set()

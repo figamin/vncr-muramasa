@@ -32,6 +32,14 @@ No images are included. `/motivation` posts a random file from `assets/motivatio
 
 Some messages link to vnclub.figamin.net pages, which are offline.
 
+## Fluxer (self-hosted)
+
+Muramasa can also run concurrently on a self-hosted **Fluxer** instance using the same cogs (`fluxer_adapter/`). Both Discord and Fluxer are optional as long as at least one is configured.
+
+1. Set `FLUXER_TOKEN` and `FLUXER_API_URL` in `.env` (or create `fluxer_token.json` with `{"token": "...", "api_url": "...", "gateway_url": "..."}`). Endpoints are discovered via `GET /.well-known/fluxer` with fallback to `<FLUXER_API_URL>/v1` and `GET /v1/gateway/bot`.
+2. Commands are invoked with text prefixes (`FLUXER_COMMAND_PREFIXES`, default `/,!`). Buttons and select menus are rendered as emoji-reaction / numbered-reply controls, modals use guided text prompts, and ephemeral replies fall back to DMs (`FLUXER_EPHEMERAL_MODE=dm_fallback|channel`).
+3. Use `/account link` on one platform and `/account link <code>` on the other to unify immersion stats across Discord and Fluxer.
+
 ## License
 
 [GNU Affero General Public License v3.0](LICENSE). Third-party parts and their licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

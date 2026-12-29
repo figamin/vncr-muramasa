@@ -3350,7 +3350,10 @@
             
             guilds.forEach(guild => {
                 const botTypeBadge = guild.bot_type ? 
-                    `<span style="background: ${guild.bot_type === 'Main Bot' ? '#5cb3ff' : '#f39c12'}; color: white; padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; margin-left: 10px;">${guild.bot_type}</span>` : 
+                    `<span style="background: ${guild.bot_type === 'Main Bot' ? '#5cb3ff' : (guild.platform === 'fluxer' ? '#9b59b6' : '#f39c12')}; color: white; padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; margin-left: 10px;">${guild.bot_type}</span>` : 
+                    '';
+                const platformBadge = guild.platform ?
+                    `<span style="background: ${guild.platform === 'fluxer' ? '#6c3483' : '#5865F2'}; color: white; padding: 3px 6px; border-radius: 4px; font-size: 10px; font-weight: bold; margin-left: 6px; text-transform: uppercase;">${escapeHtml(guild.platform)}</span>` :
                     '';
                 
                 html += `
@@ -3361,7 +3364,7 @@
                                 `<div class="guild-icon" style="background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); display: flex; align-items: center; justify-content: center; font-size: 24px; font-weight: bold; color: white;">${escapeHtml(guild.name.charAt(0).toUpperCase())}</div>`
                             }
                             <div style="flex: 1;">
-                                <div class="guild-name">${escapeHtml(guild.name)}${botTypeBadge}</div>
+                                <div class="guild-name">${escapeHtml(guild.name)}${botTypeBadge}${platformBadge}</div>
                                 <div style="font-size: 11px; color: #858585;">Server ID: ${guild.id}</div>
                             </div>
                         </div>

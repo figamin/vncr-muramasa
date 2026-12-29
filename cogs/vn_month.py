@@ -19,6 +19,7 @@ from utils import (
 )
 
 logger = logging.getLogger(__name__)
+from utils.platform import get_platform
 
 # Rate limiting for completion commands (user_id -> last_completion_time)
 completion_rate_limit = defaultdict(datetime)
@@ -649,7 +650,7 @@ class VNMonthCog(commands.Cog):
     
     def __init__(self, bot):
         self.bot = bot
-        self.db = Database()
+        self.db = Database(platform=get_platform(bot))
     
     async def cog_load(self):
         """Initialize database when cog loads"""

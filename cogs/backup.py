@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from typing import Optional
 
 from utils.database import Database
+from utils.platform import get_platform
 from utils.backup_schedule import BACKUP_RUN_TIMES
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,7 @@ class BackupCog(commands.Cog):
     
     def __init__(self, bot):
         self.bot = bot
-        self.db = Database()
+        self.db = Database(platform=get_platform(bot))
         
     async def cog_load(self):
         """Initialize database and start backup tasks when cog loads"""

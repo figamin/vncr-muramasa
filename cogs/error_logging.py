@@ -10,6 +10,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.database import Database
+from utils.platform import get_platform, is_text_channel
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ class ErrorLoggingCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.db = Database()
+        self.db = Database(platform=get_platform(bot))
         self._previous_tree_error_handler = None
 
     async def cog_load(self):
@@ -179,7 +180,7 @@ class ErrorLoggingCog(commands.Cog):
         embed.add_field(name="Command", value=command_name or "Unknown", inline=False)
         embed.add_field(name="User", value=f"{user} ({user.id})", inline=False)
         if origin_channel:
-            if isinstance(origin_channel, discord.TextChannel):
+            if is_text_channel(origin_channel):
                 location = f"{origin_channel.mention} (`{origin_channel.id}`)"
             else:
                 location = f"{origin_channel} (`{origin_channel.id}`)"

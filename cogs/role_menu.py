@@ -1,4 +1,5 @@
 import discord
+from utils.platform import is_member
 from discord import app_commands
 from discord.ext import commands
 from typing import Optional
@@ -205,7 +206,7 @@ class RoleMenuCog(commands.Cog):
     @app_commands.guild_only()
     async def roles(self, interaction: discord.Interaction):
         member = interaction.user
-        if not isinstance(member, discord.Member):
+        if not is_member(member):
             await interaction.response.send_message(
                 "This command only works in a server.", ephemeral=True)
             return

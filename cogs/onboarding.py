@@ -24,6 +24,7 @@ from utils.database import (
     parse_approver_ids as _parse_ids,
 )
 from utils.message_filter import defang_masked_links
+from utils.platform import get_platform, is_custom_activity, is_member, is_text_channel, is_thread
 
 ENTRY_BUTTON_ID = "onboarding:start"
 APPROVE_PREFIX = "onboarding:approve:"
@@ -313,7 +314,7 @@ class ReviewView(discord.ui.View):
 class OnboardingCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self.db = Database()
+        self.db = Database(platform=get_platform(bot))
 
     # ------------------------------------------------------------------
     # Native join requests
@@ -522,7 +523,7 @@ class OnboardingCog(commands.Cog):
         bits = [str(member.status).replace("dnd", "do not disturb")]
         for activity in member.activities[:3]:
             name = getattr(activity, "name", None)
-            if isinstance(activity, discord.CustomActivity):
+            if is_custom_activity(activity):
                 text = activity.name or ""
                 if text:
                     bits.append(f"custom: {_inert(text, 80)}")
@@ -610,7 +611,7 @@ class OnboardingCog(commands.Cog):
         the promise in the thread's own first message true.
         """
         return (
-            isinstance(thread, discord.Thread)
+            is_thread(thread)
             and thread.type is discord.ChannelType.private_thread
             and thread.owner_id == (self.bot.user.id if self.bot.user else None)
         )
@@ -773,7 +774,7 @@ class OnboardingCog(commands.Cog):
             return
 
         member = interaction.user
-        if isinstance(member, discord.Member):
+        if is_member(member):
             if discord.utils.get(member.roles, name=CONFIRMED_ROLE):
                 await interaction.response.send_message(
                     "You already have access. Nothing to do here.", ephemeral=True
@@ -785,7 +786,7 @@ class OnboardingCog(commands.Cog):
             thread_id = existing.get("thread_id")
             thread = guild.get_channel_or_thread(thread_id) if thread_id else None
 
-            if isinstance(thread, discord.Thread):
+            if is_thread(thread):
                 state = (
                     "waiting on the quiz"
                     if existing.get("status") == "awaiting_quiz"
@@ -826,7 +827,7 @@ class OnboardingCog(commands.Cog):
         guild, member = interaction.guild, interaction.user
         settings = await self.db.get_onboarding_settings(guild.id)
         channel = guild.get_channel(settings.get("entry_channel_id") or 0)
-        if not isinstance(channel, discord.TextChannel):
+        if not is_text_channel(channel):
             await interaction.followup.send(
                 "Verification is misconfigured. Please tell a moderator.", ephemeral=True
             )
@@ -880,7 +881,7 @@ class OnboardingCog(commands.Cog):
         settings = await self.db.get_onboarding_settings(guild.id)
         entry_channel_id = settings.get("entry_channel_id")
         channel = guild.get_channel(entry_channel_id) if entry_channel_id else None
-        if not isinstance(channel, discord.TextChannel):
+        if not is_text_channel(channel):
             await interaction.followup.send(
                 "Verification is misconfigured. Please tell a moderator.", ephemeral=True
             )
@@ -916,7 +917,7 @@ class OnboardingCog(commands.Cog):
             )
             return
 
-        if isinstance(member, discord.Member):
+        if is_member(member):
             await self._set_applying(member, True)
 
         verification = self._verification_cog()
@@ -1083,7 +1084,7 @@ class OnboardingCog(commands.Cog):
         thread = None
         if latest and latest.get("thread_id"):
             thread = member.guild.get_channel_or_thread(latest["thread_id"])
-        if isinstance(thread, discord.Thread):
+        if is_thread(thread):
             try:
                 await thread.send(body)
                 return
@@ -1117,7 +1118,7 @@ class OnboardingCog(commands.Cog):
         thread = None
         if app.get("thread_id"):
             thread = member.guild.get_channel_or_thread(app["thread_id"])
-        if isinstance(thread, discord.Thread):
+        if is_thread(thread):
             try:
                 await thread.send(thread_note)
             except discord.HTTPException as exc:
@@ -1143,7 +1144,7 @@ class OnboardingCog(commands.Cog):
         settings = await self.db.get_onboarding_settings(member.guild.id)
         channel_id = settings.get("review_channel_id")
         channel = member.guild.get_channel(channel_id) if channel_id else None
-        if not isinstance(channel, discord.TextChannel):
+        if not is_text_channel(channel):
             print(f"Onboarding: no review channel set for guild {member.guild.id}")
             return
 
@@ -1319,7 +1320,7 @@ class OnboardingCog(commands.Cog):
         """
         thread = interaction.channel
         member = interaction.user
-        if not isinstance(thread, discord.Thread) or not isinstance(member, discord.Member):
+        if not is_thread(thread) or not is_member(member):
             await interaction.response.send_message(
                 "Use this inside your verification thread.", ephemeral=True
             )
@@ -1345,7 +1346,7 @@ class OnboardingCog(commands.Cog):
         """Bring a moderator into the applicant's own thread."""
         thread = interaction.channel
         member = interaction.user
-        if not isinstance(thread, discord.Thread) or not isinstance(member, discord.Member):
+        if not is_thread(thread) or not is_member(member):
             await interaction.response.send_message(
                 "Use this inside your verification thread.", ephemeral=True
             )
@@ -1411,7 +1412,7 @@ class OnboardingCog(commands.Cog):
         self, interaction: discord.Interaction, raw_id: str, approve: bool
     ):
         guild = interaction.guild
-        if guild is None or not isinstance(interaction.user, discord.Member) or not (
+        if guild is None or not is_member(interaction.user) or not (
             await self.can_decide(guild.id, interaction.user.id)
         ):
             await interaction.response.send_message(
@@ -1794,7 +1795,7 @@ class OnboardingCog(commands.Cog):
         if guild is None:
             return False
         thread = guild.get_channel_or_thread(thread_id) if thread_id else None
-        if not isinstance(thread, discord.Thread) or thread.archived or thread.locked:
+        if not is_thread(thread) or thread.archived or thread.locked:
             # A decision can land days after the thread auto-archived, and an archived
             # thread is dropped from the guild cache and cannot be written to until it
             # is reopened. A row can also name no thread at all, since the id is written
@@ -1805,7 +1806,7 @@ class OnboardingCog(commands.Cog):
             channel = guild.get_channel(settings.get("entry_channel_id") or 0)
             member = guild.get_member(app["user_id"])
             thread = None
-            if isinstance(channel, discord.TextChannel) and member is not None:
+            if is_text_channel(channel) and member is not None:
                 thread = await self._ensure_thread(channel, member, app["id"])
         if thread is None:
             print(
@@ -1844,7 +1845,7 @@ class OnboardingCog(commands.Cog):
             return
         settings = await self.db.get_onboarding_settings(guild.id)
         channel = guild.get_channel(settings.get("review_channel_id") or 0)
-        if not isinstance(channel, discord.TextChannel):
+        if not is_text_channel(channel):
             return
         try:
             message = await channel.fetch_message(message_id)
@@ -1979,7 +1980,7 @@ class OnboardingCog(commands.Cog):
 
         if action == "post":
             target = channel or interaction.channel
-            if not isinstance(target, discord.TextChannel):
+            if not is_text_channel(target):
                 await interaction.followup.send("Pick a text channel.", ephemeral=True)
                 return
             # Deliberately short. This is the third time a newcomer meets the same

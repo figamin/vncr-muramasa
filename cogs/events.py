@@ -2,6 +2,7 @@
 import asyncio
 import discord
 from discord.ext import commands
+from utils.platform import is_forum_channel, is_text_channel, is_thread
 import json
 import logging
 import os
@@ -133,7 +134,7 @@ class EventsCog(commands.Cog):
             guild = self.bot.get_guild(guild_id)
             if guild:
                 channel = guild.get_channel(channel_id)
-                if channel and isinstance(channel, discord.TextChannel):
+                if channel and is_text_channel(channel):
                     await channel.send("It's time to bump the server again! Use `/bump` to keep us visible on DISBOARD.")
                 else:
                     print(f"Channel {channel_id} not found for bump reminder {reminder_id}")
@@ -186,7 +187,7 @@ class EventsCog(commands.Cog):
             guild = self.bot.get_guild(guild_id)
             if guild:
                 channel = guild.get_channel(channel_id)
-                if channel and isinstance(channel, discord.TextChannel):
+                if channel and is_text_channel(channel):
                     await channel.send("It's time to up the server again! Use `/up` to keep us visible on ディス速.")
                 else:
                     print(f"Channel {channel_id} not found for Dissoku reminder {reminder_id}")
@@ -242,7 +243,7 @@ class EventsCog(commands.Cog):
                     is_disboard_bump = True
                     break
         if is_disboard_bump:
-            if isinstance(message.channel, discord.TextChannel):
+            if is_text_channel(message.channel):
                 try:
                     await message.channel.send("Server bumped, sending reminder in two hours.")
                 except discord.Forbidden:
@@ -280,7 +281,7 @@ class EventsCog(commands.Cog):
                     if search_text in (field.name or "") or search_text in (field.value or ""):
                         is_dissoku_up = True
             if is_dissoku_up:
-                if isinstance(message.channel, discord.TextChannel):
+                if is_text_channel(message.channel):
                     try:
                         await message.channel.send("Server upped on Dissoku, sending reminder in two hours.")
                     except discord.Forbidden:
@@ -305,11 +306,11 @@ class EventsCog(commands.Cog):
             return
         
         # Check if message is in a forum thread
-        if not isinstance(message.channel, discord.Thread):
+        if not is_thread(message.channel):
             return
         
         # Check if the thread is from a forum channel
-        if message.channel.parent is None or not isinstance(message.channel.parent, discord.ForumChannel):
+        if message.channel.parent is None or not is_forum_channel(message.channel.parent):
             return
         
         # Check if the message mentions the bot
@@ -419,7 +420,7 @@ class EventsCog(commands.Cog):
             try:
                 settings = await onboarding.db.get_onboarding_settings(guild.id)
                 channel = guild.get_channel(settings["entry_channel_id"])
-                if isinstance(channel, discord.TextChannel):
+                if is_text_channel(channel):
                     return channel
                 print(
                     f"Welcome: onboarding entry channel "
@@ -433,7 +434,7 @@ class EventsCog(commands.Cog):
             print(f"Welcome: no verification_channel configured for guild {guild.id}")
             return None
         channel = guild.get_channel(int(configured))
-        if not isinstance(channel, discord.TextChannel):
+        if not is_text_channel(channel):
             print(f"Welcome: verification_channel {configured} is missing or not a text channel")
             return None
         return channel
@@ -549,7 +550,7 @@ class EventsCog(commands.Cog):
             return
 
         channel = guild.get_channel(int(welcome_channel_id))
-        if not channel or not isinstance(channel, discord.TextChannel):
+        if not channel or not is_text_channel(channel):
             return
 
         # Simple join notification

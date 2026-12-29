@@ -28,6 +28,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.database import Database
+from utils.platform import get_platform, is_member, is_message, is_thread
 from utils.media_detect import message_has_visual_media
 from utils.message_filter import (
     apply_rules, compile_rules, validate_pattern,
@@ -227,7 +228,7 @@ class MessageFilterCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.db = Database()
+        self.db = Database(platform=get_platform(bot))
         # Compiled rules + exempt roles + excluded channels, refreshed when rules_version changes.
         self._compiled = []
         self._excluded_roles: Set[int] = set()
@@ -383,7 +384,7 @@ class MessageFilterCog(commands.Cog):
         its thread's id. Messages in ordinary threads never do: a thread started from a
         message keeps that message in the parent channel."""
         channel = message.channel
-        return isinstance(channel, discord.Thread) and message.id == channel.id
+        return is_thread(channel) and message.id == channel.id
 
     async def _process_message(self, message: discord.Message, cleaned: str, matched: List[int],
                                settings: dict, attach_media: bool, mediaflag):
@@ -481,7 +482,7 @@ class MessageFilterCog(commands.Cog):
 
     def _resolve_channel(self, message: discord.Message) -> Tuple[Optional[discord.abc.GuildChannel], Optional[discord.Thread]]:
         channel = message.channel
-        if isinstance(channel, discord.Thread):
+        if is_thread(channel):
             return channel.parent, channel
         return channel, None
 
@@ -615,7 +616,7 @@ class MessageFilterCog(commands.Cog):
         if ref is None:
             return None
         resolved = ref.resolved
-        if not isinstance(resolved, discord.Message):
+        if not is_message(resolved):
             return None
         # Strip the bot's own trailing author marker first: the replied-to message may
         # itself be one of its reposts, and the marker would otherwise surface as
@@ -645,7 +646,7 @@ class MessageFilterCog(commands.Cog):
         if ref is None:
             return None
         resolved = ref.resolved
-        if not isinstance(resolved, discord.Message):
+        if not is_message(resolved):
             return None
         # Strip the bot's own trailing author marker first (the replied-to message may be
         # one of its reposts) so it doesn't surface as "[ ](url)" junk in the quote.
@@ -687,7 +688,7 @@ class MessageFilterCog(commands.Cog):
         if ref is None:
             return None
         resolved = ref.resolved
-        if not isinstance(resolved, discord.Message):
+        if not is_message(resolved):
             return None
         if not self._reply_ping_requested(message):
             return None
@@ -821,7 +822,7 @@ class MessageFilterCog(commands.Cog):
         """A Discord timeout blocks sending/editing messages and slash commands but NOT button
         or modal interactions, so these handlers must self-enforce it, or a timed-out member
         could keep rewriting/deleting their reposts while supposedly silenced."""
-        return isinstance(user, discord.Member) and user.is_timed_out()
+        return is_member(user) and user.is_timed_out()
 
     async def _can_manage_repost(self, interaction: discord.Interaction, repost: discord.Message) -> bool:
         """True only if the actor may edit/delete this repost: the original poster (per

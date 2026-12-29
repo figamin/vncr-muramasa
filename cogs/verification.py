@@ -112,7 +112,8 @@ class VerificationCog(commands.Cog):
         """Initialize backup system when cog loads"""
         # Initialize backup database instance
         from utils.database import Database
-        self.backup_db = Database()
+        from utils.platform import get_platform
+        self.backup_db = Database(platform=get_platform(self.bot))
         await self.backup_db.initialize()
         
         self.auto_backup_task.start()
@@ -2585,6 +2586,7 @@ class VerificationCog(commands.Cog):
                 backup_channels = await self.backup_db.get_backup_channels()
             else:
                 from utils.database import Database
+                from utils.platform import get_platform
                 db = Database()
                 await db.initialize()  # Ensure it's initialized
                 backup_channels = await db.get_backup_channels()

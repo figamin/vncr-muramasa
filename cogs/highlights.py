@@ -9,6 +9,7 @@ import asyncio
 import os
 
 from utils.database import Database
+from utils.platform import get_platform
 from utils.message_filter import strip_author_marker
 
 logger = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ class HighlightsCog(commands.Cog):
     
     def __init__(self, bot):
         self.bot = bot
-        self.db = Database()  # for the repost_authors lookup (highlights the bot's own reposts)
+        self.db = Database(platform=get_platform(bot))  # for the repost_authors lookup (highlights the bot's own reposts)
         # Track which messages have already been highlighted to prevent duplicates
         # Format: {message_id: timestamp}
         self.highlighted_messages: Dict[int, datetime] = {}

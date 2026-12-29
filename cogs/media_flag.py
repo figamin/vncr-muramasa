@@ -25,6 +25,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from utils.database import Database
+from utils.platform import get_platform, is_member
 from utils.media_detect import message_has_visual_media
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ class MediaFlagCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.db = Database()
+        self.db = Database(platform=get_platform(bot))
         # Cache of (settings, excluded_role_ids) for the per-message should_attach check,
         # reloaded only when the media-flag config version bumps.
         self._attach_cfg = None
@@ -95,7 +96,7 @@ class MediaFlagCog(commands.Cog):
         member = message.author
         if member.id in opted_out:
             return False
-        if excluded and isinstance(member, discord.Member) and {r.id for r in member.roles} & excluded:
+        if excluded and is_member(member) and {r.id for r in member.roles} & excluded:
             return False
         return True
 
@@ -167,7 +168,7 @@ class MediaFlagCog(commands.Cog):
     async def _flag_is_ignored(self, member, vote: str) -> bool:
         """True if a 'flag' vote shouldn't count because the member holds an ignored role. 'safe'
         always counts. Single-sourced so on_vote and on_vote_item can't drift on the rule."""
-        if vote != "flag" or not isinstance(member, discord.Member):
+        if vote != "flag" or not is_member(member):
             return False
         ignored = set(await self.db.get_media_flag_ignored_roles())
         return bool(ignored and {r.id for r in member.roles} & ignored)

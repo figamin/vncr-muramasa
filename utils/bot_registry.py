@@ -68,6 +68,7 @@ def update_bot_guilds(bot_name, bot_instance):
                 'roles': len(guild.roles) - 1,  # Subtract 1 to exclude @everyone role
                 'icon_url': str(guild.icon.url) if guild.icon else None,
                 'features': guild.features if hasattr(guild, 'features') else [],
+                'platform': getattr(bot_instance, 'platform', 'discord'),
                 'last_updated': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             }
             guilds_info.append(guild_data)

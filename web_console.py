@@ -163,6 +163,27 @@ bot_start_time = datetime.now()
 
 # Bot instance reference (will be set by main.py)
 bot_instance = None
+fluxer_bot_instance = None
+
+
+def _active_bots():
+    bots = []
+    if bot_instance is not None:
+        bots.append(("Main Bot", "discord", bot_instance))
+    if fluxer_bot_instance is not None:
+        bots.append(("Fluxer Bot", "fluxer", fluxer_bot_instance))
+    return bots
+
+
+def _close_all_bots():
+    for _, _, b in _active_bots():
+        try:
+            if not b.is_closed():
+                loop = b.loop
+                if loop and not loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(b.close(), loop).result(timeout=5)
+        except Exception:
+            pass
 
 # Shared DB handle for the message word-filter management routes. Reads/writes the
 # same vnbot.db the bot uses, so console edits go live on the next message.
@@ -875,13 +896,20 @@ def get_info():
         minutes, seconds = divmod(remainder, 60)
         uptime_str = f"{days}d {hours}h {minutes}m {seconds}s"
         
-        # Check if bot is connected
-        bot_running = False
+        # Check if bots are connected
+        discord_running = False
         if bot_instance:
             try:
-                bot_running = not bot_instance.is_closed() and bot_instance.is_ready()
+                discord_running = not bot_instance.is_closed() and bot_instance.is_ready()
             except:
-                bot_running = False
+                discord_running = False
+        fluxer_running = False
+        if fluxer_bot_instance:
+            try:
+                fluxer_running = not fluxer_bot_instance.is_closed() and fluxer_bot_instance.is_ready()
+            except:
+                fluxer_running = False
+        bot_running = discord_running or fluxer_running
         
         info = {
             'uptime': uptime_str,
@@ -893,7 +921,9 @@ def get_info():
             'python_version': platform.python_version(),
             'platform': platform.system() + ' ' + platform.release(),
             'console_port': PORT,
-            'bot_running': bot_running
+            'bot_running': bot_running,
+            'discord_running': discord_running,
+            'fluxer_running': fluxer_running,
         }
         
         return jsonify({'success': True, 'info': info})
@@ -917,20 +947,15 @@ def get_guilds():
                 return
             guild_map[key] = guild_data
         
-        # Get main bot guilds
-        if bot_instance and bot_instance.guilds:
-            for guild in bot_instance.guilds:
-                # Count non-bot members
+        # Get guilds from active bots (Discord and Fluxer)
+        for _bot_label, _bot_plat, _bot_obj in _active_bots():
+            if not _bot_obj or not getattr(_bot_obj, 'guilds', None):
+                continue
+            for guild in _bot_obj.guilds:
                 human_count = sum(1 for member in guild.members if not member.bot)
-                
-                # Count online users (all users including bots with status != offline)
-                # Status can be: online, idle, dnd (do not disturb), offline, streaming
-                # Note: Presence intent must be enabled in Discord Developer Portal for this to work
                 try:
                     total_online = sum(1 for member in guild.members 
                                      if str(member.status) != 'offline')
-                    
-                    # Count online human users only (excluding bots)
                     human_online = sum(1 for member in guild.members 
                                      if not member.bot and str(member.status) != 'offline')
                 except Exception as e:
@@ -949,10 +974,11 @@ def get_guilds():
                     'created_at': guild.created_at.strftime('%Y-%m-%d %H:%M:%S') if guild.created_at else None,
                     'text_channels': len(guild.text_channels),
                     'voice_channels': len(guild.voice_channels),
-                    'roles': len(guild.roles) - 1,  # Subtract 1 to exclude @everyone role
+                    'roles': max(len(guild.roles) - 1, 0),
                     'icon_url': str(guild.icon.url) if guild.icon else None,
                     'features': guild.features if hasattr(guild, 'features') else [],
-                    'bot_type': 'Main Bot'
+                    'bot_type': _bot_label,
+                    'platform': _bot_plat,
                 }
                 add_guild_entry(guild_data)
         
@@ -1017,9 +1043,7 @@ def stop_bot():
                     logger.info(f"Running under PM2, using 'pm2 stop {pm2_name}'")
                     subprocess.run(['pm2', 'stop', pm2_name], check=True)
                 else:
-                    loop = bot_instance.loop
-                    if loop and not loop.is_closed():
-                        asyncio.run_coroutine_threadsafe(bot_instance.close(), loop)
+                    _close_all_bots()
             except Exception as e:
                 logger.error(f"Error during shutdown: {e}")
 
@@ -1041,13 +1065,8 @@ def restart_bot():
                 time.sleep(1)  # Brief delay to let response be sent
                 logger.info("Web console requested bot restart - restarting process...")
 
-                # Close the bot gracefully first
-                loop = bot_instance.loop
-                if loop and not loop.is_closed():
-                    try:
-                        asyncio.run_coroutine_threadsafe(bot_instance.close(), loop).result(timeout=5)
-                    except:
-                        pass
+                # Close all active bots gracefully first
+                _close_all_bots()
 
                 time.sleep(2)  # Give Flask time to finish
 
